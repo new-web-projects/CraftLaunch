@@ -8,10 +8,6 @@ export default async function Home() {
 
   return (
     <main className="flex flex-1 flex-col items-center justify-center gap-8 px-6 py-24 text-center">
-      <span className="rounded-full border border-border bg-secondary px-3 py-1 text-xs font-medium tracking-wide text-secondary-foreground uppercase">
-        Part 4 — Admin Panel &amp; Configuration
-      </span>
-
       <div className="space-y-4">
         <h1 className="text-4xl font-semibold tracking-tight text-foreground sm:text-5xl">
           {site.name}
@@ -34,9 +30,8 @@ export default async function Home() {
 
       <p className="max-w-sm text-xs text-muted-foreground">
         Browse <Link href="/packages" className="underline underline-offset-2 hover:text-foreground">packages</Link>,
-        manage <Link href="/bookings" className="underline underline-offset-2 hover:text-foreground">bookings</Link>, or
-        head to the admin panel if you have access. This screen just confirms the foundation
-        underneath all of it is still working.
+        manage your <Link href="/bookings" className="underline underline-offset-2 hover:text-foreground">bookings</Link>, or
+        head to the admin panel if you have access.
       </p>
     </main>
   );

@@ -1,5 +1,7 @@
 from rest_framework import serializers
 
+from apps.configuration.services import get_pricing_currency
+
 from .models import (
     Package,
     PackageFeature,
@@ -64,12 +66,26 @@ class PackageListSerializer(serializers.ModelSerializer):
     tier_display = serializers.CharField(source="get_tier_display", read_only=True)
     technologies = TechnologySerializer(many=True, read_only=True)
     tags = TagSerializer(many=True, read_only=True)
+    currency = serializers.SerializerMethodField()
+
+    def get_currency(self, obj):
+        """The currency `starting_price` is quoted — and will be
+        charged — in. A package price is a bare number, so without
+        this the frontend had to guess a symbol, and guessed "$" while
+        the payment pages billed in ₹. Read once per request and
+        shared across a list's items through the serializer context
+        (the configuration read is cached, but a Redis round trip per
+        row is still a round trip per row)."""
+        context = self.context
+        if "pricing_currency" not in context:
+            context["pricing_currency"] = get_pricing_currency()
+        return context["pricing_currency"]
 
     class Meta:
         model = Package
         fields = [
             "id", "slug", "name", "tier", "tier_display", "service_category",
-            "starting_price", "delivery_days", "revision_count",
+            "starting_price", "currency", "delivery_days", "revision_count",
             "technologies", "tags",
         ]
 

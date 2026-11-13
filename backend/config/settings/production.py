@@ -92,3 +92,13 @@ SECURE_HSTS_PRELOAD = env.bool("DJANGO_HSTS_PRELOAD", default=False)
 # Set when running behind a reverse proxy (nginx, the deployment/ config
 # in this repo) that terminates TLS and forwards this header.
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# How many reverse proxies sit between the internet and this app. DRF's
+# per-address throttles (the anonymous limit and the payment webhook's)
+# identify a caller by X-Forwarded-For; the deployment's nginx *appends*
+# the real client address to whatever the client sent, so with this
+# unset a caller can dodge a throttle just by sending a different
+# X-Forwarded-For on every request. With it set, DRF reads the address
+# the nearest proxies added — the one a client can't forge. 1 matches
+# deployment/nginx; raise it if another proxy or CDN sits in front.
+REST_FRAMEWORK = {**REST_FRAMEWORK, "NUM_PROXIES": env.int("NUM_PROXIES", default=1)}

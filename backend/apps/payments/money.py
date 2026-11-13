@@ -29,6 +29,13 @@ _CENTS = Decimal("0.01")
 # ratio, this is the one place that changes.
 PAISE_PER_RUPEE = 100
 
+# The smallest order Razorpay accepts: 100 of the currency's smallest
+# unit — INR 1.00, USD 1.00 and so on (Razorpay Orders API, `amount`:
+# "The amount must be at least USD 1.00"). Checking it here, before the
+# API call, turns an opaque gateway error that would repeat on every
+# retry into a clear message at the point the price is known.
+MIN_ORDER_PAISE = 100
+
 
 def round_money(amount: Decimal) -> Decimal:
     """Round to 2 decimal places using the app's one fixed rule."""

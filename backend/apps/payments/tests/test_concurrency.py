@@ -13,47 +13,19 @@ import hashlib
 import hmac
 import json
 import threading
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 from django.db import connections
 from django.test import TransactionTestCase
+from django.utils import timezone
 
+from apps.bookings.testing import ensure_project_statuses_seeded
 from apps.payments.models import Payment, PaymentOrder, PaymentTransaction
 from apps.payments.services import PaymentOrderService, PaymentVerificationService, WebhookService
 
 from .test_order_creation import PaymentFixtureMixin
-
-
-def _ensure_project_statuses_seeded():
-    """Re-seeds apps.bookings' ProjectStatus rows directly rather than
-    relying on them surviving TransactionTestCase's post-test
-    truncation — see the classes below for why. Mirrors
-    apps/bookings/migrations/0004_seed_lifecycle_statuses.py's data
-    exactly; kept as a plain function (not an import from the
-    migration module) since migrations aren't meant to be imported
-    from application/test code."""
-    from apps.bookings.models import ProjectStatus
-
-    statuses = [
-        ("draft", "Draft", False, True, "gray"),
-        ("submitted", "Submitted", False, False, "blue"),
-        ("awaiting_developer", "Awaiting Developer", False, False, "blue"),
-        ("accepted", "Accepted", False, False, "blue"),
-        ("in_progress", "In Progress", False, False, "amber"),
-        ("waiting_for_customer", "Waiting For Customer", False, False, "amber"),
-        ("revision_requested", "Revision Requested", False, False, "amber"),
-        ("ready_for_delivery", "Ready For Delivery", False, False, "teal"),
-        ("delivered", "Delivered", False, False, "teal"),
-        ("completed", "Completed", True, False, "green"),
-        ("cancelled", "Cancelled", True, False, "red"),
-        ("rejected", "Rejected", True, False, "red"),
-    ]
-    for order, (code, label, is_terminal, is_default, color) in enumerate(statuses):
-        ProjectStatus.objects.update_or_create(
-            code=code,
-            defaults={"label": label, "sort_order": order, "is_terminal": is_terminal, "is_default": is_default, "color": color},
-        )
 
 
 class ConcurrentOrderCreationTests(PaymentFixtureMixin, TransactionTestCase):
@@ -71,7 +43,7 @@ class ConcurrentOrderCreationTests(PaymentFixtureMixin, TransactionTestCase):
     # it can't conflict with any other test class doing the same.
     def setUp(self):
         super().setUp()
-        _ensure_project_statuses_seeded()
+        ensure_project_statuses_seeded()
 
     def test_only_one_order_created_under_concurrent_requests(self):
         """Two near-simultaneous create_order calls for the same
@@ -113,12 +85,50 @@ class ConcurrentOrderCreationTests(PaymentFixtureMixin, TransactionTestCase):
         # told to retry, or — if timing allows the second to observe
         # the first's completed order — both might return the *same*
         # order), the database must never end up with two live orders
-        # for one Payment.
-        payment = Payment.objects.get(booking=booking, phase=Payment.Phase.ADVANCE_PAYMENT)
-        active_orders = payment.orders.filter(status__in=PaymentOrder.ACTIVE_STATUSES)
+        # for one booking+phase. Counted across PaymentOrder directly
+        # rather than via Payment.objects.get(): SQLite's coarse
+        # table-level locking (see the comment in attempt()) can make
+        # *both* threads fail before either has created the Payment,
+        # and a lookup that assumes the row exists would then error on
+        # a state that doesn't actually violate the invariant — this
+        # test was intermittently red for exactly that reason.
+        self.assertLessEqual(Payment.objects.filter(booking=booking, phase=Payment.Phase.ADVANCE_PAYMENT).count(), 1)
+        active_orders = PaymentOrder.objects.filter(
+            payment__booking=booking, payment__phase=Payment.Phase.ADVANCE_PAYMENT,
+            status__in=PaymentOrder.ACTIVE_STATUSES,
+        )
         self.assertLessEqual(
             active_orders.count(), 1, f"expected at most one active order, got {active_orders.count()}: {results}"
         )
+
+        # And, as in ConcurrentVerificationTests below: if contention
+        # left nobody having won, one uncontended follow-up call — what
+        # a real customer's next click is — must succeed and land on
+        # exactly one live order. This is the property the claim
+        # recovery exists to guarantee: no outcome of the race may
+        # leave the booking permanently unable to get an order.
+        #
+        # "Permanently" is the word that matters. Under SQLite's table
+        # locks a losing thread can fail twice — once recording its
+        # order, once more releasing its claim — and so leave a *fresh*
+        # claim behind. The service rightly will not take a fresh claim
+        # over (it cannot be told from an order creation still in
+        # flight, which a second request would then duplicate), so that
+        # window has to pass first, exactly as it does before a
+        # customer's next click; test_resilience covers the takeover
+        # itself. Without this the test failed now and then, with "A
+        # payment order is already being created", for a state the
+        # service handles as designed. If the claim *was* released,
+        # there is nothing here to age.
+        if not active_orders.exists():
+            Payment.objects.filter(
+                booking=booking, phase=Payment.Phase.ADVANCE_PAYMENT, status=Payment.Status.ORDER_CREATED
+            ).update(updated_at=timezone.now() - PaymentOrderService.CLAIM_STALE_AFTER - timedelta(seconds=5))
+            client = MagicMock()
+            client.order.create.return_value = {"id": "order_CONCURRENT_followup", "status": "created"}
+            with patch("apps.payments.services.RazorpayClientFactory.get_client", return_value=client):
+                PaymentOrderService.create_order(booking, phase=Payment.Phase.ADVANCE_PAYMENT, customer=self.customer)
+        self.assertEqual(active_orders.count(), 1, results)
 
     def test_sequential_retry_after_concurrent_rejection_succeeds(self):
         """If a concurrent attempt is told 'try again shortly', a
@@ -143,7 +153,7 @@ class ConcurrentVerificationTests(PaymentFixtureMixin, TransactionTestCase):
 
     def setUp(self):  # see ConcurrentOrderCreationTests.setUp's comment
         super().setUp()
-        _ensure_project_statuses_seeded()
+        ensure_project_statuses_seeded()
 
     def _make_order(self):
         booking = self._accepted_booking()

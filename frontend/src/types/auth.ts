@@ -36,13 +36,35 @@ export interface ApiErrorBody {
   [field: string]: unknown;
 }
 
+/**
+ * The human-readable message for an error response body. The API
+ * reports a rule violation as {"detail": ["message"]} (a list — that is
+ * what the services' validation errors serialize to) as often as
+ * {"detail": "message"}, and a serializer rejecting a field as
+ * {"field": ["message"]} with no `detail` at all. Reading only
+ * `detail` as a string handled the first by accident and showed a
+ * generic "Request failed" for the last.
+ */
+function messageFromBody(body: ApiErrorBody): string {
+  const detail: unknown = body.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail.filter((m): m is string => typeof m === "string");
+    if (messages.length) return messages.join(" ");
+  }
+  for (const value of Object.values(body)) {
+    if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  }
+  return "Request failed";
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
   body: ApiErrorBody;
 
   constructor(status: number, body: ApiErrorBody) {
-    super(body.detail ?? "Request failed");
+    super(messageFromBody(body));
     this.status = status;
     this.code = body.code;
     this.body = body;

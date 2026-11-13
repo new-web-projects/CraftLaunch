@@ -13,6 +13,12 @@ import { configurationApi } from "@/lib/configuration-api";
 import { SettingsPageShell, Field, FieldGrid } from "@/components/admin/settings-page-shell";
 import type { AdminPaymentConfig } from "@/types/configuration";
 
+// The currencies the backend accepts for payments (SUPPORTED_CURRENCIES in
+// backend/apps/configuration/models.py — all two-decimal currencies, which
+// is what the paise conversion assumes). A free-text field here used to
+// accept any three characters, including ones that would mis-scale a charge.
+const CURRENCIES = ["INR", "USD", "EUR", "GBP", "AUD", "CAD"];
+
 interface FormValues {
   razorpay_key_id: string;
   razorpay_key_secret: string;
@@ -66,7 +72,7 @@ export default function PaymentSettingsPage() {
   return (
     <SettingsPageShell
       title="Payment Settings"
-      description="Razorpay configuration. This saves and validates credentials only — payments aren't processed yet."
+      description="Razorpay credentials, mode and currency. These drive checkout for every project payment."
       status={status}
       saving={saving}
       saved={saved}
@@ -97,16 +103,22 @@ export default function PaymentSettingsPage() {
       <div className="flex items-center gap-2 rounded-md border border-border bg-secondary/50 p-3">
         <Checkbox id="is_enabled" {...register("is_enabled")} />
         <label htmlFor="is_enabled" className="text-sm font-medium text-foreground">
-          Enable payments
+          Enable payment gateway
         </label>
-        <span className="ml-auto text-xs text-muted-foreground">Configuration only — no charges are processed by this build.</span>
+        <span className="ml-auto text-xs text-muted-foreground">
+          Lets customers pay through Razorpay. To require payment before work starts, also turn on Payments in Feature Flags.
+        </span>
       </div>
 
       <FieldGrid>
         <Field label="Key ID" htmlFor="razorpay_key_id">
           <Input id="razorpay_key_id" {...register("razorpay_key_id")} />
         </Field>
-        <Field label="Mode" htmlFor="mode">
+        <Field
+          label="Mode"
+          htmlFor="mode"
+          hint="Sandbox needs a test key ID (rzp_test_…); Live needs a live key ID (rzp_live_…)."
+        >
           <Select id="mode" {...register("mode")}>
             <option value="SANDBOX">Sandbox</option>
             <option value="LIVE">Live</option>
@@ -131,8 +143,16 @@ export default function PaymentSettingsPage() {
         </Field>
       </FieldGrid>
 
-      <Field label="Default currency" htmlFor="default_currency">
-        <Input id="default_currency" className="max-w-[8rem]" {...register("default_currency")} />
+      <Field
+        label="Currency"
+        htmlFor="default_currency"
+        hint="Package prices are quoted and charged in this currency. A project keeps the currency it was first priced in."
+      >
+        <Select id="default_currency" className="max-w-[8rem]" {...register("default_currency")}>
+          {CURRENCIES.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
+        </Select>
       </Field>
     </SettingsPageShell>
   );

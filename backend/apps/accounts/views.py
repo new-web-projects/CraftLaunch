@@ -180,6 +180,18 @@ class RefreshView(APIView):
             new_refresh.set_jti()
             new_refresh.set_exp()
             new_refresh.set_iat()
+            # The newly-rotated token must be registered as outstanding
+            # (independently of BLACKLIST_AFTER_ROTATION above) so that a
+            # later logout-all or per-session revoke can find and
+            # blacklist *this* token by its jti. Without this, only the
+            # very first token issued at login (auto-registered by
+            # RefreshToken.for_user()) is ever revocable — every token
+            # produced by a later rotation would silently outlive
+            # "log out of all devices" and per-session revoke.
+            try:
+                new_refresh.outstand()
+            except AttributeError:
+                pass
         except TokenError as e:
             raise InvalidToken(e.args[0])
 
@@ -213,6 +225,47 @@ class LogoutView(APIView):
         return response
 
 
+def _current_session_jti(request):
+    """
+    Best-effort jti of the refresh token in the current request's cookie,
+    or None if it's absent or invalid. Shared by SessionListView (to mark
+    which session is "this device") and ChangePasswordView (to exclude the
+    current session from being logged out below).
+    """
+    token_str = request.COOKIES.get(settings.AUTH_REFRESH_COOKIE_NAME)
+    if not token_str:
+        return None
+    try:
+        return str(RefreshToken(token_str)["jti"])
+    except TokenError:
+        return None
+
+
+def _revoke_other_sessions(user, *, except_jti=None):
+    """
+    Blacklists every outstanding refresh token for `user` and deletes the
+    matching UserSession rows, optionally leaving one jti untouched.
+
+    Shared by LogoutAllView (revokes every session — except_jti=None) and
+    ChangePasswordView (revokes every *other* session so the request
+    that's changing the password doesn't immediately log itself out).
+    """
+    outstanding = OutstandingToken.objects.filter(user=user)
+    if except_jti:
+        outstanding = outstanding.exclude(jti=except_jti)
+    blacklisted_jtis = set(
+        BlacklistedToken.objects.filter(token__user=user).values_list("token__jti", flat=True)
+    )
+    for token in outstanding:
+        if token.jti not in blacklisted_jtis:
+            BlacklistedToken.objects.get_or_create(token=token)
+
+    sessions = UserSession.objects.filter(user=user)
+    if except_jti:
+        sessions = sessions.exclude(jti=except_jti)
+    sessions.delete()
+
+
 class LogoutAllView(APIView):
     """POST /api/auth/logout-all/ — blacklists every outstanding
     refresh token for the current user (all devices), including the
@@ -221,15 +274,7 @@ class LogoutAllView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        outstanding = OutstandingToken.objects.filter(user=request.user)
-        blacklisted_jtis = set(
-            BlacklistedToken.objects.filter(token__user=request.user).values_list("token__jti", flat=True)
-        )
-        for token in outstanding:
-            if token.jti not in blacklisted_jtis:
-                BlacklistedToken.objects.get_or_create(token=token)
-
-        UserSession.objects.filter(user=request.user).delete()
+        _revoke_other_sessions(request.user)
 
         response = Response({"detail": "Logged out of all devices."}, status=status.HTTP_200_OK)
         clear_refresh_cookie(response)
@@ -357,7 +402,14 @@ class ChangePasswordView(GenericAPIView):
         serializer.is_valid(raise_exception=True)
         request.user.set_password(serializer.validated_data["new_password"])
         request.user.save(update_fields=["password"])
-        return Response({"detail": "Password changed. Please log in again on other devices."}, status=200)
+
+        # Actually enforce the "other devices" part rather than just
+        # claiming it: revoke every session but the one making this
+        # request (which just re-authenticated via the current password
+        # to get here, so it's fine to leave it signed in).
+        _revoke_other_sessions(request.user, except_jti=_current_session_jti(request))
+
+        return Response({"detail": "Password changed. You've been logged out of your other devices."}, status=200)
 
 
 class DeleteAccountRequestView(APIView):
@@ -385,16 +437,8 @@ class SessionListView(GenericAPIView):
     serializer_class = SessionSerializer
 
     def get(self, request):
-        current_token = request.COOKIES.get(settings.AUTH_REFRESH_COOKIE_NAME)
-        current_jti = None
-        if current_token:
-            try:
-                current_jti = str(RefreshToken(current_token)["jti"])
-            except TokenError:
-                pass
-
         sessions = UserSession.objects.filter(user=request.user)
-        serializer = self.get_serializer(sessions, many=True, context={"current_jti": current_jti})
+        serializer = self.get_serializer(sessions, many=True, context={"current_jti": _current_session_jti(request)})
         return Response(serializer.data)
 
 

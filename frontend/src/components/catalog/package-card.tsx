@@ -3,6 +3,7 @@ import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { formatMoney } from "@/lib/utils";
 import type { PackageListItem } from "@/types/catalog";
 
 export function PackageCard({ pkg }: { pkg: PackageListItem }) {
@@ -17,7 +18,7 @@ export function PackageCard({ pkg }: { pkg: PackageListItem }) {
       </CardHeader>
       <CardContent className="flex-1 space-y-3">
         <p className="text-2xl font-semibold text-foreground">
-          from ${pkg.starting_price}
+          from {formatMoney(pkg.starting_price, pkg.currency)}
         </p>
         <dl className="grid grid-cols-2 gap-2 text-sm text-muted-foreground">
           <div>

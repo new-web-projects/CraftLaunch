@@ -27,12 +27,20 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from typing import BinaryIO, Protocol
+from urllib.parse import quote
 
 from django.conf import settings
 
 
 @dataclass(frozen=True)
 class StoredFile:
+    """What save() returns. `url` is the file's *public* URL, meant only
+    for assets that are public by design (site branding). Booking
+    attachments are private and never use it — they're fetched through
+    the authenticated download endpoint — and it is never a presigned,
+    expiring link: persisting one of those as if it were permanent is
+    how a logo used to stop loading an hour after it was uploaded."""
+
     provider: str
     key: str
     url: str
@@ -43,6 +51,7 @@ class StorageBackend(Protocol):
 
     def save(self, key: str, file: BinaryIO, content_type: str) -> StoredFile: ...
     def url(self, key: str) -> str: ...
+    def download_url(self, key: str, filename: str) -> str: ...
     def delete(self, key: str) -> None: ...
 
 
@@ -70,6 +79,16 @@ class LocalStorageBackend:
 
         return default_storage.url(key)
 
+    def download_url(self, key: str, filename: str) -> str:
+        # Local files are never handed out by URL — nothing serves
+        # MEDIA_ROOT publicly, and they shouldn't be: attachments are
+        # private. The API streams them itself, behind the same
+        # booking-participant check as everything else (see
+        # bookings.views.AttachmentDownloadView), so there is no URL to
+        # return. Kept on the interface so callers don't branch on the
+        # provider's identity to ask for "a way to download this".
+        raise NotImplementedError("Local attachments are streamed by the API, not served by URL.")
+
     def delete(self, key: str) -> None:
         from django.core.files.storage import default_storage
 
@@ -83,6 +102,7 @@ class S3StorageBackend:
         import boto3
 
         self._bucket = bucket
+        self._region = region
         self._client = boto3.client(
             "s3",
             aws_access_key_id=access_key_id,
@@ -92,13 +112,38 @@ class S3StorageBackend:
 
     def save(self, key: str, file: BinaryIO, content_type: str) -> StoredFile:
         self._client.upload_fileobj(file, self._bucket, key, ExtraArgs={"ContentType": content_type})
-        return StoredFile(provider=self.provider_name, key=key, url=self.url(key))
+        return StoredFile(provider=self.provider_name, key=key, url=self.public_url(key))
+
+    def public_url(self, key: str) -> str:
+        """The plain, unsigned object URL. It only resolves for objects
+        that are publicly readable — which is intended for exactly one
+        prefix: `site-config/` (site branding). The bucket needs a
+        policy granting anonymous `s3:GetObject` on `site-config/*`
+        while everything else, `bookings/` above all, stays private.
+        (A presigned URL can't stand in here: it expires, and the URL is
+        persisted and shown to every visitor.)"""
+        host = f"{self._bucket}.s3.{self._region}.amazonaws.com" if self._region else f"{self._bucket}.s3.amazonaws.com"
+        return f"https://{host}/{quote(key, safe='/')}"
 
     def url(self, key: str) -> str:
         # Presigned, time-limited — attachments are private, not
         # served from a public bucket/CDN.
         return self._client.generate_presigned_url(
             "get_object", Params={"Bucket": self._bucket, "Key": key}, ExpiresIn=3600
+        )
+
+    def download_url(self, key: str, filename: str) -> str:
+        # Same presigned, time-limited URL as url(), but S3 is told to
+        # answer with `Content-Disposition: attachment`, so the browser
+        # saves the file instead of rendering it. Matters for more than
+        # tidiness: SVG is an allowed image type and an SVG rendered
+        # inline can run script.
+        ascii_name = filename.encode("ascii", "replace").decode().replace('"', "").replace("\\", "")
+        disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
+        return self._client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self._bucket, "Key": key, "ResponseContentDisposition": disposition},
+            ExpiresIn=3600,
         )
 
     def delete(self, key: str) -> None:
@@ -133,13 +178,28 @@ class CloudinaryStorageBackend:
         url, _ = cloudinary.utils.cloudinary_url(key, resource_type="auto", secure=True)
         return url
 
+    def download_url(self, key: str, filename: str) -> str:
+        return self.url(key)
+
     def delete(self, key: str) -> None:
         import cloudinary.uploader
 
         cloudinary.uploader.destroy(key, resource_type="auto")
 
 
-def get_storage_backend() -> StorageBackend:
+def get_storage_backend(provider: str | None = None) -> StorageBackend:
+    """The backend for `provider`, or for the currently active provider
+    when none is given.
+
+    Writes (uploads) use the active provider. Anything that touches an
+    *existing* file — deleting it, handing out a download link — must
+    pass that file's own recorded `storage_provider` instead: after an
+    admin switches providers, old files still live where they were
+    saved, and asking the new provider to delete or locate them quietly
+    does nothing (a delete that "succeeds" and orphans the file; a
+    download that points at the wrong bucket). Credentials still come
+    from the one StorageConfiguration — only *which provider class*
+    is chosen follows the argument."""
     try:
         # Lazy import, matching this file's existing style for
         # boto3/cloudinary — avoids a module-level dependency between
@@ -148,7 +208,7 @@ def get_storage_backend() -> StorageBackend:
         from apps.configuration.services import get_storage_configuration
 
         config = get_storage_configuration()
-        provider = config.active_provider
+        provider = provider or config.active_provider
         if provider == "S3":
             return S3StorageBackend(
                 bucket=config.s3_bucket_name,
@@ -168,7 +228,7 @@ def get_storage_backend() -> StorageBackend:
         # (mid-migration, or that app somehow not installed) — fall
         # back to the original env-based selection rather than break
         # every attachment upload over an unrelated app's hiccup.
-        provider = getattr(settings, "STORAGE_PROVIDER", "LOCAL")
+        provider = provider or getattr(settings, "STORAGE_PROVIDER", "LOCAL")
         if provider == "S3":
             return S3StorageBackend(
                 bucket=settings.AWS_STORAGE_BUCKET_NAME,

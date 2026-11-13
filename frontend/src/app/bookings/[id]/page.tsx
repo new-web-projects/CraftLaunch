@@ -142,9 +142,9 @@ function BookingDetailContent() {
     load();
   }
 
-  async function handleAddNote(content: string) {
+  async function handleAddNote(content: string, isInternal: boolean) {
     if (!booking) return;
-    await bookingsApi.addNote(booking.id, content);
+    await bookingsApi.addNote(booking.id, content, isInternal);
     load();
   }
 
@@ -380,6 +380,7 @@ function BookingDetailContent() {
                 bookingId={booking.id}
                 attachments={booking.attachments}
                 canModify={canModifyAttachments}
+                lockedAttachmentIds={booking.delivery?.files.map((file) => file.id) ?? []}
               />
             </CardContent>
           </Card>
@@ -403,14 +404,14 @@ function BookingDetailContent() {
                 <CardTitle>Notes</CardTitle>
               </CardHeader>
               <CardContent>
-                <NotesPanel notes={booking.notes} onAddNote={handleAddNote} />
+                <NotesPanel notes={booking.notes} onAddNote={handleAddNote} canMarkInternal={isAdmin} />
               </CardContent>
             </Card>
           ) : null}
         </div>
 
         <div className="space-y-6">
-          {showLifecyclePanels && (
+          {showLifecyclePanels && (Boolean(isOwner) || isAdmin) && (
             <Button variant="outline" className="w-full" asChild>
               <Link href={`/bookings/${booking.id}/payment`}>
                 <CreditCard className="mr-1.5 h-3.5 w-3.5" /> View Payments

@@ -1,5 +1,4 @@
-import { ApiError, type ApiErrorBody } from "@/types/auth";
-import { apiClient, getAccessToken } from "@/lib/api-client";
+import { apiClient } from "@/lib/api-client";
 import type {
   BookingDetail,
   BookingListItem,
@@ -25,7 +24,27 @@ interface PaginatedResponse<T> {
   results: T[];
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+/**
+ * Hands a downloaded file to the browser's "save" flow. A link click on
+ * an object URL (rather than window.open or a bare href) is what lets
+ * the browser keep the original filename — and it works for the
+ * authenticated fetch()-then-blob path, where there is no URL the
+ * browser could be pointed at directly.
+ */
+function triggerBrowserDownload(href: string, filename: string, revokeAfter: boolean): void {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  if (revokeAfter) {
+    // Revoked on a later tick: some browsers read the object URL
+    // asynchronously after click().
+    setTimeout(() => URL.revokeObjectURL(href), 10_000);
+  }
+}
 
 export const bookingsApi = {
   list: (params?: { status?: string; ordering?: string }) => {
@@ -49,32 +68,28 @@ export const bookingsApi = {
   deleteAttachment: (bookingId: string, attachmentId: string) =>
     apiClient.delete<void>(`/api/bookings/${bookingId}/attachments/${attachmentId}/`),
 
-  /**
-   * File upload needs a real multipart/form-data body (browser-set
-   * Content-Type with boundary), which api-client.ts's shared
-   * request() doesn't support — it always JSON-stringifies. Kept as a
-   * standalone function rather than extending that shared client, so
-   * Part 2's auth plumbing stays untouched; this still reuses the
-   * same in-memory access token via getAccessToken().
-   */
-  async uploadAttachment(bookingId: string, file: File): Promise<ProjectAttachment> {
+  /** Multipart upload — goes through the shared authenticated client,
+   * so an expired access token is refreshed and the upload retried like
+   * any other request. */
+  uploadAttachment: (bookingId: string, file: File) => {
     const formData = new FormData();
     formData.append("file", file);
+    return apiClient.upload<ProjectAttachment>(`/api/bookings/${bookingId}/attachments/`, formData);
+  },
 
-    const response = await fetch(`${API_URL}/api/bookings/${bookingId}/attachments/`, {
-      method: "POST",
-      credentials: "include",
-      headers: {
-        ...(getAccessToken() ? { Authorization: `Bearer ${getAccessToken()}` } : {}),
-      },
-      body: formData,
-    });
-
-    const data = await response.json().catch(() => undefined);
-    if (!response.ok) {
-      throw new ApiError(response.status, (data as ApiErrorBody) ?? { detail: response.statusText });
+  /**
+   * Downloads an attachment through the authenticated API endpoint —
+   * the only way to reach a file's contents; there is no public URL
+   * for one. Local files arrive as bytes; cloud-stored files as a
+   * short-lived link the browser is then pointed at.
+   */
+  async downloadAttachment(bookingId: string, attachmentId: string, filename: string): Promise<void> {
+    const result = await apiClient.download(`/api/bookings/${bookingId}/attachments/${attachmentId}/download/`);
+    if (result.kind === "url") {
+      triggerBrowserDownload(result.url, filename, false);
+    } else {
+      triggerBrowserDownload(URL.createObjectURL(result.blob), filename, true);
     }
-    return data as ProjectAttachment;
   },
 
   // ---- Part 5: dashboards ----
@@ -130,8 +145,8 @@ export const bookingsApi = {
   // ---- Part 5: notes and requirements ----
 
   notes: (id: string) => apiClient.get<BookingNote[]>(`/api/bookings/${id}/notes/`),
-  addNote: (id: string, content: string) =>
-    apiClient.post<BookingNote>(`/api/bookings/${id}/notes/`, { content }),
+  addNote: (id: string, content: string, isInternal = false) =>
+    apiClient.post<BookingNote>(`/api/bookings/${id}/notes/`, { content, is_internal: isInternal }),
 
   requirements: (id: string) => apiClient.get<CustomerRequirement[]>(`/api/bookings/${id}/requirements/`),
   addRequirement: (id: string, input: { title: string; description?: string; priority?: string }) =>

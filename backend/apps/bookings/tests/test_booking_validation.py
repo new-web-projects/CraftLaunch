@@ -1,4 +1,6 @@
 import datetime
+import json
+from pathlib import Path
 
 from django.core.exceptions import ValidationError
 from django.test import TestCase
@@ -19,6 +21,46 @@ class BusinessAndWebsiteNameValidationTests(TestCase):
     def test_name_with_disallowed_characters_rejected(self):
         with self.assertRaises(ValidationError):
             validators.validate_business_name("<script>alert(1)</script>")
+
+    def test_two_character_name_is_accepted(self):
+        """The message has always said "at least 2 characters"; the old
+        pattern quietly required 3."""
+        validators.validate_business_name("AB")
+        validators.validate_website_name("Zo")
+
+    def test_names_are_stripped_before_validation(self):
+        validators.validate_business_name("  Acme Co  ")
+
+
+class NameRuleSharedVectorTests(TestCase):
+    """The same accept/reject vectors the frontend's test suite runs
+    (shared/contracts/name-validation.json) — the guard against the
+    booking form's regex and this module drifting apart, which is how
+    "Café Müller" came to pass here and fail in the browser."""
+
+    VECTORS = json.loads(
+        (Path(__file__).resolve().parents[4] / "shared" / "contracts" / "name-validation.json").read_text(encoding="utf-8")
+    )
+
+    def test_every_valid_vector_is_accepted(self):
+        for value in self.VECTORS["valid"]:
+            with self.subTest(value=value):
+                self.assertTrue(validators.is_valid_name(value))
+
+    def test_every_invalid_vector_is_rejected(self):
+        for value in self.VECTORS["invalid"]:
+            with self.subTest(value=value):
+                self.assertFalse(validators.is_valid_name(value))
+
+    def test_validators_agree_with_is_valid_name(self):
+        for value in self.VECTORS["valid"]:
+            with self.subTest(value=value):
+                validators.validate_business_name(value)
+                validators.validate_website_name(value)
+        for value in self.VECTORS["invalid"]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    validators.validate_website_name(value)
 
 
 class DeliveryDateValidationTests(TestCase):

@@ -16,13 +16,11 @@ const schema = z.object({
   default_language: z.string().min(2).max(10),
   timezone: z.string().min(1).max(64),
   date_format: z.string().min(1).max(20),
-  currency: z.string().length(3, "Use a 3-letter code, e.g. INR"),
 });
 
 type FormValues = z.infer<typeof schema>;
 
 const DATE_FORMATS = ["DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"];
-const CURRENCIES = ["INR", "USD", "EUR", "GBP", "AUD", "CAD"];
 const LANGUAGES = [
   { code: "en", label: "English" },
   { code: "hi", label: "Hindi" },
@@ -47,7 +45,6 @@ export default function GeneralSettingsPage() {
         default_language: data.default_language,
         timezone: data.timezone,
         date_format: data.date_format,
-        currency: data.currency,
       });
     }
   }, [data, reset]);
@@ -59,7 +56,7 @@ export default function GeneralSettingsPage() {
   return (
     <SettingsPageShell
       title="General Settings"
-      description="Language, timezone, date format, and currency defaults."
+      description="Language, timezone and date format defaults."
       status={status}
       saving={saving}
       saved={saved}
@@ -75,13 +72,12 @@ export default function GeneralSettingsPage() {
             ))}
           </Select>
         </Field>
-        <Field label="Currency" htmlFor="currency">
-          <Select id="currency" {...register("currency")}>
-            {CURRENCIES.map((c) => (
-              <option key={c} value={c}>{c}</option>
-            ))}
-          </Select>
-          {errors.currency && <p className="text-xs text-destructive">{errors.currency.message}</p>}
+        <Field
+          label="Currency"
+          htmlFor="currency"
+          hint="Prices are quoted and charged in the payment currency — change it in Payment Settings."
+        >
+          <Input id="currency" value={data?.currency ?? ""} readOnly disabled />
         </Field>
       </FieldGrid>
 

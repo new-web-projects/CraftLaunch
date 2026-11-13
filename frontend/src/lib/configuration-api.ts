@@ -1,5 +1,4 @@
-import { ApiError, type ApiErrorBody } from "@/types/auth";
-import { apiClient, getAccessToken } from "@/lib/api-client";
+import { apiClient } from "@/lib/api-client";
 import type {
   AdminEmailConfig,
   AdminFeatureFlags,
@@ -11,8 +10,6 @@ import type {
   SiteAsset,
   TestConnectionResult,
 } from "@/types/configuration";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export const configurationApi = {
   public: () => apiClient.get<PublicConfiguration>("/api/settings/public/"),
@@ -54,30 +51,15 @@ export const configurationApi = {
   },
 
   /**
-   * Multipart upload, same reasoning and same shape as
-   * bookings-api.ts's uploadAttachment: api-client.ts's shared
-   * request() always JSON-stringifies its body, so a real file
-   * upload (browser-set Content-Type with boundary) has to bypass it
-   * and call fetch directly, reusing only the in-memory access token.
+   * Multipart upload through the shared client's upload(), the same one
+   * bookings-api.ts's uploadAttachment uses: an access token that has
+   * expired is refreshed and the upload retried, instead of the admin
+   * being told the upload failed.
    */
-  async uploadAsset(asset: SiteAsset, file: File): Promise<{ url: string; asset: string }> {
+  uploadAsset(asset: SiteAsset, file: File): Promise<{ url: string; asset: string }> {
     const formData = new FormData();
     formData.append("file", file);
-
-    const response = await fetch(`${API_URL}/api/settings/site/assets/${asset}/`, {
-      method: "POST",
-      credentials: "include",
-      headers: {
-        ...(getAccessToken() ? { Authorization: `Bearer ${getAccessToken()}` } : {}),
-      },
-      body: formData,
-    });
-
-    const data = await response.json().catch(() => undefined);
-    if (!response.ok) {
-      throw new ApiError(response.status, (data as ApiErrorBody) ?? { detail: response.statusText });
-    }
-    return data as { url: string; asset: string };
+    return apiClient.upload<{ url: string; asset: string }>(`/api/settings/site/assets/${asset}/`, formData);
   },
 
   async testStorageConnection(): Promise<TestConnectionResult> {

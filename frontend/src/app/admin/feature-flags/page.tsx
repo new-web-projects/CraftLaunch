@@ -22,15 +22,19 @@ interface FormValues {
 }
 
 const FLAGS: { key: keyof FormValues; label: string; hint: string }[] = [
-  { key: "booking_enabled", label: "Bookings", hint: "The whole booking flow — creating and managing bookings." },
+  { key: "booking_enabled", label: "Bookings", hint: "When off, customers can't create new bookings. Existing projects carry on." },
   { key: "blog_enabled", label: "Blog", hint: "Not built yet — reserved for a future part." },
   { key: "reviews_enabled", label: "Reviews", hint: "Not built yet — reserved for a future part." },
   { key: "support_enabled", label: "Support", hint: "Not built yet — reserved for a future part." },
-  { key: "payments_enabled", label: "Payments", hint: "Configuration exists (Payment Settings); processing isn't built yet." },
-  { key: "registration_enabled", label: "Registration", hint: "Whether new accounts can sign up at all." },
-  { key: "developer_signup_enabled", label: "Developer signup", hint: "Registration must also be enabled." },
-  { key: "customer_signup_enabled", label: "Customer signup", hint: "Registration must also be enabled." },
-  { key: "maintenance_mode", label: "Maintenance mode", hint: "Shows a maintenance page to visitors on the public site." },
+  {
+    key: "payments_enabled",
+    label: "Payments",
+    hint: "Require payment: the advance before work can start and the final payment before delivery is accepted. Needs the payment gateway enabled and configured in Payment Settings.",
+  },
+  { key: "registration_enabled", label: "Registration", hint: "Saved, but not enforced yet — new accounts can still sign up whatever this is set to." },
+  { key: "developer_signup_enabled", label: "Developer signup", hint: "Saved, but not enforced yet." },
+  { key: "customer_signup_enabled", label: "Customer signup", hint: "Saved, but not enforced yet." },
+  { key: "maintenance_mode", label: "Maintenance mode", hint: "Shows a banner on this admin dashboard. A public maintenance page isn't built yet, so visitors can still use the site." },
 ];
 
 export default function FeatureFlagsPage() {
@@ -52,7 +56,7 @@ export default function FeatureFlagsPage() {
   return (
     <SettingsPageShell
       title="Feature Flags"
-      description="Turn whole sections of the site on or off without a deployment."
+      description="Switches for parts of the site. Bookings and Payments are enforced by the backend today; the others are saved for the features that will use them."
       status={status}
       saving={saving}
       saved={saved}

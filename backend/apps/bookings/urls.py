@@ -28,6 +28,11 @@ urlpatterns = [
         views.AttachmentDeleteView.as_view(),
         name="attachment-delete",
     ),
+    path(
+        "<uuid:pk>/attachments/<uuid:attachment_id>/download/",
+        views.AttachmentDownloadView.as_view(),
+        name="attachment-download",
+    ),
     # Part 5 — project request accept/reject
     path("<uuid:pk>/accept/", views.ProjectAcceptView.as_view(), name="accept"),
     path("<uuid:pk>/reject/", views.ProjectRejectView.as_view(), name="reject"),

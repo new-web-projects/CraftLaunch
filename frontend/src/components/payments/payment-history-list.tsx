@@ -2,14 +2,10 @@ import Link from "next/link";
 
 import { EmptyState } from "@/components/shared/states";
 import { Card, CardContent } from "@/components/ui/card";
+import { formatMoney } from "@/lib/utils";
 import type { PaymentHistoryItem } from "@/types/payments";
 import { Receipt } from "lucide-react";
 import { PaymentStatusBadge } from "./payment-status-badge";
-
-function formatMoney(amount: string, currency: string): string {
-  const symbol = currency === "INR" ? "₹" : `${currency} `;
-  return `${symbol}${Number(amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
-}
 
 export function PaymentHistoryList({ payments }: { payments: PaymentHistoryItem[] }) {
   if (payments.length === 0) {

@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { catalogApi } from "@/lib/catalog-api";
+import { formatMoney } from "@/lib/utils";
 import type { PackageDetail } from "@/types/catalog";
 
 export default function PackageDetailPage() {
@@ -54,7 +55,7 @@ export default function PackageDetailPage() {
         <Card>
           <CardContent className="pt-6">
             <p className="text-xs uppercase tracking-wide text-muted-foreground">Starting at</p>
-            <p className="text-2xl font-semibold text-foreground">${pkg.starting_price}</p>
+            <p className="text-2xl font-semibold text-foreground">{formatMoney(pkg.starting_price, pkg.currency)}</p>
           </CardContent>
         </Card>
         <Card>

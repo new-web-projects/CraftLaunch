@@ -7,10 +7,13 @@ revisions; developers accept work, manage the timeline, and deliver it;
 admins configure everything else — site branding, storage provider,
 payment settings, and theme — from a single Admin Panel.
 
-**This repository is at Part 3: Core Database Architecture & Booking
-Foundation.** Accounts, login, packages, and booking creation/tracking
-are all live. Payments and the role dashboards are intentionally not
-implemented yet — see [Pending Features](#pending-features).
+**This repository is at Part 6: Razorpay Payment Foundation.** Accounts
+and sessions, the package catalog, bookings through acceptance,
+timeline, milestones, revisions and delivery, the Admin Panel's global
+settings, and Razorpay payments (an advance and a final payment per
+project, verified server-side and by webhook) are all live. Refunds are
+recorded when Razorpay reports them but cannot be started from here yet
+— see [Pending features](#pending-features).
 
 ## Tech stack
 
@@ -21,7 +24,7 @@ implemented yet — see [Pending Features](#pending-features).
 | Database  | PostgreSQL (Neon)                                               |
 | Cache     | Redis (rate limiting / throttling)                               |
 | Storage   | AWS S3 or Cloudinary, admin-switchable (abstraction live since Part 3) |
-| Payments  | Razorpay (later part)                                           |
+| Payments  | Razorpay — Orders, Checkout and signed webhooks (Part 6)        |
 | Auth      | JWT + refresh tokens (httpOnly cookie), role-based access        |
 
 ## Folder structure
@@ -31,11 +34,13 @@ craftlaunch/
 ├── frontend/       Next.js app (App Router, TypeScript, Tailwind, shadcn/ui)
 ├── backend/        Django project + REST API
 │   └── apps/
-│       ├── accounts/  Users, roles, profiles, JWT auth (Part 2)
-│       ├── core/      Shared abstract model mixins (Part 3)
-│       ├── catalog/   Categories, types, packages, features (Part 3)
-│       └── bookings/  Bookings, attachments, timeline (Part 3)
-├── shared/         Cross-language constants/types kept in sync by hand
+│       ├── accounts/       Users, roles, profiles, JWT auth and sessions (Part 2)
+│       ├── core/           Shared abstract model mixins (Part 3)
+│       ├── catalog/        Categories, types, packages, features (Part 3)
+│       ├── bookings/       Bookings, attachments, timeline, lifecycle (Parts 3, 5)
+│       ├── configuration/  Admin-editable site, storage, email and payment settings (Part 4)
+│       └── payments/       Razorpay orders, verification, webhooks, reconciliation (Part 6)
+├── shared/         Cross-language constants, types and test contracts
 ├── deployment/     Dockerfiles, docker-compose, nginx
 ├── docs/           Architecture notes
 ├── scripts/        setup.sh, dev.sh
@@ -68,31 +73,54 @@ cp backend/.env.example backend/.env
 docker compose -f deployment/docker-compose.yml up --build
 ```
 
-## Running the backend test suite
+## Taking payments
+
+Payments are off until an admin turns them on. In **Admin → Payment
+Settings** enter the Razorpay keys, choose Sandbox or Live, and add the
+webhook in the Razorpay Dashboard, with Payment Capture set to
+Automatic. The exact URL, events and the reconciliation job are in the
+"Part 6" section of [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Never commit real keys: `backend/.env` and `frontend/.env.local` are
+gitignored and the `.env.example` files document every variable.
+
+## Running the test suites
 
 ```bash
+# Backend (hermetic SQLite settings; CI also migrates a real Postgres)
 cd backend
 DJANGO_SETTINGS_MODULE=config.settings.test ./venv/bin/python manage.py test
+
+# Frontend
+cd frontend
+npm run lint && npm test && npm run build
 ```
 
-99 tests: registration, login, logout/logout-all, refresh rotation,
-email verification, password reset, rate limiting, role permissions
-(Parts 1–2), plus package listing/creation, booking creation/
-validation/cancellation, attachment upload structure, and booking
-object-level permissions (Part 3).
+The backend suite covers authentication and session revocation, role
+permissions, the catalog, bookings and the project lifecycle, the
+settings API, and the payment flow end to end: amount and paise
+handling, price snapshots, order creation and ownership checks,
+signature and amount/currency verification, duplicate orders and
+verifications, webhook signing and idempotency, refunds, state
+transitions, reconciliation and the manual-review workflow, and what
+each role is allowed to see. The frontend suite covers the payment
+page and its states, the admin payments screen, booking-name
+validation (against the same accept/reject cases the backend runs, in
+`shared/contracts/`) and money formatting.
 
 ## Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — settings structure,
   environment variables, deployment topology, JWT/cookie design, role
-  isolation, the catalog/booking data model, and the storage
-  abstraction.
+  isolation, the catalog/booking data model, the storage abstraction,
+  and (Part 6) how a payment moves, Razorpay setup, reconciliation and
+  what is carried forward on purpose.
 - [`shared/README.md`](shared/README.md) — why constants are
-  duplicated across `frontend/` and `backend/`, and when that should
-  change.
+  duplicated across `frontend/` and `backend/`, how the shared test
+  contracts keep the two sides in step, and when that should change.
 
 ## Pending features
 
-The Settings model + Admin Panel that makes site name/logo/payments/
-theme actually editable, Razorpay integration, and the customer/
-developer/admin dashboards themselves.
+Not built yet: starting a refund from the platform (refunds Razorpay
+reports are recorded, nothing here initiates one), wallet and
+withdrawals, commission, chat, WhatsApp notifications, the blog,
+support tickets, reviews, and paid bug-fix rebooking.

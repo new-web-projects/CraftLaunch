@@ -22,6 +22,19 @@ shared concept (roles / storage provider names) and neither side
 consumes it yet, so the extra tooling isn't earning its keep until a
 second and third shared value shows up.
 
+## Contracts: one set of cases, two implementations
+
+Some rules have to be *implemented* twice, because the browser checks
+them before submitting and the server checks them again — the booking
+business/website name is one. Those implementations can't import each
+other, so `contracts/` holds the cases instead of the code: a JSON file
+of values that must be accepted and values that must be rejected. The
+backend suite and the frontend suite each run every case through their
+own implementation, so a change to one side that the other doesn't
+follow fails a test instead of reaching a customer as "the form said
+yes, the server said no". Add a case to the file whenever the rule
+changes.
+
 ## What goes here vs. what doesn't
 
 - **Goes here:** enum-like values referenced by both sides (role
@@ -39,3 +52,4 @@ second and third shared value shows up.
 | `constants/roles.ts`     | Role and storage-provider names, TypeScript side     |
 | `constants/roles.py`     | Role and storage-provider names, Python side         |
 | `types/common.ts`        | Shared API response shapes (pagination, errors)      |
+| `contracts/name-validation.json` | Accept/reject cases for the booking name rule, run by both test suites |

@@ -86,6 +86,14 @@ class Payment(UUIDModel, TimeStampedModel):
 
     TERMINAL_STATUSES = {Status.CAPTURED, Status.REFUNDED, Status.CANCELLED}
 
+    # "This phase has been paid for" — what the project lifecycle gates
+    # (start work, accept delivery, the final-payment prerequisite) and
+    # the payment summary mean by captured. A partial refund leaves the
+    # money received and mostly kept, so it must not turn an
+    # already-paid advance back into "unpaid" and lock the customer out
+    # of the final payment; only a *full* refund does that.
+    SETTLED_STATUSES = {Status.CAPTURED, Status.PARTIALLY_REFUNDED}
+
     booking = models.ForeignKey(Booking, on_delete=models.PROTECT, related_name="payments")
     customer = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -103,7 +111,24 @@ class Payment(UUIDModel, TimeStampedModel):
 
     captured_at = models.DateTimeField(null=True, blank=True)
     failure_code = models.CharField(max_length=50, blank=True, default="")
+    # What the *customer* is allowed to read about why a payment failed:
+    # Razorpay's own customer-facing error text, or one of this app's
+    # fixed sentences — never a raw exception message. The technical
+    # detail goes in the PaymentEvent trail, which only admins can see.
     failure_reason = models.CharField(max_length=255, blank=True, default="")
+
+    # Manual-review marker for the reconciliation foundation. Set
+    # whenever the books and Razorpay disagree in a way code must not
+    # resolve on its own (a second capture for an already-paid phase, an
+    # amount or currency that doesn't match, a webhook that asks for an
+    # illegal status move, an order Razorpay reports paid that we never
+    # recorded) — always together with a RECONCILIATION_MISMATCH event
+    # that says what happened. Cleared only by an admin recording a
+    # REVIEW_RESOLVED event (ReconciliationService.resolve_review).
+    # Deliberately separate from `status`: a flagged payment keeps its
+    # real financial status; nothing about the history is overwritten.
+    needs_review = models.BooleanField(default=False, db_index=True)
+    review_reason = models.CharField(max_length=255, blank=True, default="")
 
     class Meta:
         ordering = ["-created_at"]
@@ -113,6 +138,10 @@ class Payment(UUIDModel, TimeStampedModel):
             # Payment. This is the DB-level backstop behind
             # PaymentOrderService's own get-or-create check.
             models.UniqueConstraint(fields=["booking", "phase"], name="unique_payment_per_booking_phase"),
+            # A payment for nothing is never legitimate; the service
+            # refuses to create one (PaymentCalculationService.
+            # validate_payable_amount) and the database backs that up.
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="payment_amount_positive"),
         ]
         indexes = [
             models.Index(fields=["customer", "-created_at"]),
@@ -125,6 +154,10 @@ class Payment(UUIDModel, TimeStampedModel):
     @property
     def is_captured(self) -> bool:
         return self.status == self.Status.CAPTURED
+
+    @property
+    def is_settled(self) -> bool:
+        return self.status in self.SETTLED_STATUSES
 
 
 class PaymentOrder(UUIDModel, TimeStampedModel):
@@ -156,6 +189,26 @@ class PaymentOrder(UUIDModel, TimeStampedModel):
     class Meta:
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["payment", "-created_at"])]
+        constraints = [
+            # At most one live (CREATED / ATTEMPTED) order per Payment —
+            # "prevent duplicate active orders", enforced by the
+            # database rather than only by PaymentOrderService's
+            # claim-then-create sequence. If that sequence ever has a
+            # hole (a new code path, a manual script, a bug), the
+            # second live order fails here instead of quietly existing
+            # next to the first and handing a customer the stale one.
+            # The status list must match ACTIVE_STATUSES above — a test
+            # (test_constraints.py) fails if they drift apart.
+            models.UniqueConstraint(
+                fields=["payment"],
+                condition=models.Q(status__in=["CREATED", "ATTEMPTED"]),
+                name="unique_active_order_per_payment",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0) & models.Q(amount_paise__gt=0),
+                name="payment_order_amount_positive",
+            ),
+        ]
 
     def __str__(self):
         return self.razorpay_order_id
@@ -222,8 +275,10 @@ class PaymentEvent(models.Model):
         WEBHOOK_VERIFICATION_FAILED = "WEBHOOK_VERIFICATION_FAILED", "Webhook verification failed"
         REFUND_INITIATED = "REFUND_INITIATED", "Refund initiated"
         REFUND_PROCESSED = "REFUND_PROCESSED", "Refund processed"
+        REFUND_FAILED = "REFUND_FAILED", "Refund failed"
         RECONCILIATION_MISMATCH = "RECONCILIATION_MISMATCH", "Reconciliation mismatch"
         RECONCILIATION_OK = "RECONCILIATION_OK", "Reconciliation confirmed"
+        REVIEW_RESOLVED = "REVIEW_RESOLVED", "Manual review completed"
 
     payment = models.ForeignKey(Payment, on_delete=models.CASCADE, null=True, blank=True, related_name="events")
     event_type = models.CharField(max_length=30, choices=EventType.choices)
@@ -240,6 +295,19 @@ class PaymentEvent(models.Model):
     class Meta:
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["payment", "-created_at"])]
+
+    def save(self, *args, **kwargs):
+        # Append-only, as the docstring promises: an audit entry can be
+        # written once and never rewritten. (QuerySet.update/delete and
+        # the cascade from deleting a Payment bypass model methods by
+        # design — nothing in this project does either, and the Django
+        # admin for this model has no change or delete permission.)
+        if not self._state.adding:
+            raise RuntimeError("PaymentEvent rows are append-only and cannot be modified.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise RuntimeError("PaymentEvent rows are append-only and cannot be deleted.")
 
     def __str__(self):
         return f"{self.get_event_type_display()} ({self.created_at:%Y-%m-%d %H:%M})"
@@ -316,6 +384,15 @@ class ProjectPriceSnapshot(models.Model):
     agreed_price = models.DecimalField(max_digits=10, decimal_places=2)
     currency = models.CharField(max_length=3, default="INR")
     snapshotted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            # A zero or negative price must never be frozen: the
+            # snapshot is immutable, so an unpayable one would make the
+            # booking unpayable forever even after the package price is
+            # fixed. get_or_create_snapshot refuses to create one.
+            models.CheckConstraint(condition=models.Q(agreed_price__gt=0), name="snapshot_price_positive"),
+        ]
 
     def __str__(self):
         return f"{self.booking_id} — {self.currency} {self.agreed_price}"

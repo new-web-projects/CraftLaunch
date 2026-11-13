@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -9,15 +9,15 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useAuth } from "@/contexts/auth-context";
 import { paymentsApi } from "@/lib/payments-api";
 import { openRazorpayCheckout } from "@/lib/razorpay-checkout";
+import { formatMoney } from "@/lib/utils";
 import type { Payment, PaymentPhase, RazorpayCheckoutSuccessResponse } from "@/types/payments";
 import { PaymentStatusBadge } from "./payment-status-badge";
 
 type FlowState = "idle" | "opening" | "verifying" | "checking";
 
-function formatMoney(amount: string, currency: string): string {
-  const symbol = currency === "INR" ? "₹" : `${currency} `;
-  return `${symbol}${Number(amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
+/** Statuses where an earlier attempt ended without a capture and the
+ * customer can simply pay again (the backend allows a new order). */
+const RETRYABLE_STATUSES = new Set(["FAILED", "VERIFICATION_FAILED", "CANCELLED", "EXPIRED"]);
 
 interface PaymentPhaseSectionProps {
   bookingId: string;
@@ -25,7 +25,12 @@ interface PaymentPhaseSectionProps {
   label: string;
   amount: string;
   currency: string;
-  isEligible: boolean;
+  /** From the backend's payment summary (`advance_can_pay` /
+   * `final_can_pay`): whether Pay Now should be offered. */
+  canPay: boolean;
+  /** From the summary (`*_blocked_reason`): why not, when `canPay` is
+   * false. Shown as-is. */
+  blockedReason: string | null;
   websiteName: string;
   onCaptured: () => void;
 }
@@ -38,6 +43,11 @@ interface PaymentPhaseSectionProps {
  * verify failure never says "payment failed" outright; only the
  * backend's own recorded status (fetched via Check Status) is ever
  * treated as authoritative.
+ *
+ * Whether the customer may pay at all is not decided here: the page
+ * passes the backend's `canPay` / `blockedReason` for this phase. This
+ * component only decides what to *render* for each combination of that
+ * and the payment's recorded status.
  */
 export function PaymentPhaseSection({
   bookingId,
@@ -45,7 +55,8 @@ export function PaymentPhaseSection({
   label,
   amount,
   currency,
-  isEligible,
+  canPay,
+  blockedReason,
   websiteName,
   onCaptured,
 }: PaymentPhaseSectionProps) {
@@ -54,6 +65,18 @@ export function PaymentPhaseSection({
   const [flowState, setFlowState] = useState<FlowState>("idle");
   const [error, setError] = useState<string | null>(null);
   const [dismissedNotice, setDismissedNotice] = useState(false);
+
+  // The current flow state, readable synchronously. React state lags a
+  // render behind, which is enough room for a fast double-click to
+  // start two orders' worth of checkout, and for Razorpay's "modal
+  // dismissed" callback — which can arrive right after a successful
+  // payment — to be mistaken for "the customer walked away" while we
+  // are still verifying that very payment.
+  const flowRef = useRef<FlowState>("idle");
+  const moveTo = (next: FlowState) => {
+    flowRef.current = next;
+    setFlowState(next);
+  };
 
   const getStatus = phase === "ADVANCE_PAYMENT" ? paymentsApi.getAdvanceStatus : paymentsApi.getFinalStatus;
   const createOrder = phase === "ADVANCE_PAYMENT" ? paymentsApi.createAdvanceOrder : paymentsApi.createFinalOrder;
@@ -68,21 +91,29 @@ export function PaymentPhaseSection({
   }, [bookingId, phase]);
 
   const handleCheckStatus = () => {
-    setFlowState("checking");
+    if (flowRef.current !== "idle") return;
+    moveTo("checking");
     getStatus(bookingId)
       .then((p) => {
         setPayment(p);
-        if (p?.status === "CAPTURED") onCaptured();
+        if (p?.is_paid) {
+          setError(null);
+          setDismissedNotice(false);
+          onCaptured();
+        }
       })
-      .finally(() => setFlowState("idle"));
+      .catch(() => setError("Couldn't check the payment status. Please try again in a moment."))
+      .finally(() => moveTo("idle"));
   };
 
   const handleCheckoutSuccess = async (result: RazorpayCheckoutSuccessResponse) => {
-    setFlowState("verifying");
+    moveTo("verifying");
     try {
       const verified = await verify(bookingId, result);
       setPayment(verified);
-      setFlowState("idle");
+      setError(null);
+      setDismissedNotice(false);
+      moveTo("idle");
       onCaptured();
     } catch {
       // A verify call can fail two very different ways: the backend
@@ -92,7 +123,7 @@ export function PaymentPhaseSection({
       // gone through. Either way, don't tell the customer the
       // payment failed — only the backend's own recorded status,
       // fetched via Check Status, is authoritative.
-      setFlowState("idle");
+      moveTo("idle");
       setError(
         "We couldn't confirm your payment right away. If you completed checkout, use \"Check Status\" below rather than paying again."
       );
@@ -101,9 +132,10 @@ export function PaymentPhaseSection({
   };
 
   const handlePayNow = async () => {
+    if (flowRef.current !== "idle") return; // duplicate click
     setError(null);
     setDismissedNotice(false);
-    setFlowState("opening");
+    moveTo("opening");
     try {
       const order = await createOrder(bookingId);
       await openRazorpayCheckout({
@@ -114,19 +146,28 @@ export function PaymentPhaseSection({
         customerEmail: user?.email,
         onSuccess: handleCheckoutSuccess,
         onDismiss: () => {
-          setFlowState("idle");
+          if (flowRef.current === "verifying") return; // a payment is being confirmed — not a walk-away
+          moveTo("idle");
           setDismissedNotice(true);
         },
       });
     } catch (err) {
-      setFlowState("idle");
+      moveTo("idle");
       setError(err instanceof Error ? err.message : "Couldn't start the payment. Please try again.");
     }
   };
 
-  const isCaptured = payment?.status === "CAPTURED";
+  // "Paid" is the backend's call (`is_paid`: captured, or only partly
+  // refunded afterwards) — not a comparison against one status here, which
+  // would show a partly refunded phase as unpaid.
+  const isPaid = payment?.is_paid === true;
   const isInFlight = flowState !== "idle";
-  const showCheckStatus = payment?.status === "PENDING" || payment?.status === "AUTHORIZED" || Boolean(error);
+  const isUnconfirmed = payment?.status === "PENDING" || payment?.status === "AUTHORIZED";
+  const isRetry = payment !== null && RETRYABLE_STATUSES.has(payment.status);
+  // An unconfirmed payment can be resolved whether or not a *new*
+  // payment is currently allowed (e.g. the gateway was switched off
+  // after the customer paid), so Check Status doesn't depend on canPay.
+  const showCheckStatus = isUnconfirmed || dismissedNotice || Boolean(error);
 
   return (
     <Card>
@@ -146,28 +187,45 @@ export function PaymentPhaseSection({
         )}
         {dismissedNotice && !error && (
           <Alert>
-            <AlertDescription>Checkout closed — no payment was made. You can try again anytime.</AlertDescription>
+            <AlertDescription>
+              Checkout was closed before the payment was confirmed. You can try again, or use &quot;Check Status&quot; if
+              you did complete it.
+            </AlertDescription>
           </Alert>
         )}
+        {isRetry && !error && !dismissedNotice && (
+          <p className="text-sm text-muted-foreground">The last attempt didn&apos;t go through. You can try again.</p>
+        )}
 
-        {isCaptured ? (
+        {isPaid ? (
           <p className="text-sm text-emerald-600 dark:text-emerald-400">
             Payment received{payment?.captured_at ? ` on ${new Date(payment.captured_at).toLocaleDateString()}` : ""}.
           </p>
-        ) : !isEligible ? (
-          <p className="text-sm text-muted-foreground">Not available yet.</p>
         ) : (
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={handlePayNow} disabled={isInFlight}>
-              {flowState === "opening" ? "Opening…" : flowState === "verifying" ? "Confirming payment…" : "Pay Now"}
-            </Button>
-            {showCheckStatus && (
-              <Button variant="outline" onClick={handleCheckStatus} disabled={isInFlight}>
-                <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-                {flowState === "checking" ? "Checking…" : "Check Status"}
-              </Button>
+          <>
+            {!canPay && <p className="text-sm text-muted-foreground">{blockedReason ?? "Not available yet."}</p>}
+            {(canPay || showCheckStatus) && (
+              <div className="flex flex-wrap gap-2">
+                {canPay && (
+                  <Button onClick={handlePayNow} disabled={isInFlight}>
+                    {flowState === "opening"
+                      ? "Opening…"
+                      : flowState === "verifying"
+                        ? "Confirming payment…"
+                        : isRetry
+                          ? "Try Again"
+                          : "Pay Now"}
+                  </Button>
+                )}
+                {showCheckStatus && (
+                  <Button variant="outline" onClick={handleCheckStatus} disabled={isInFlight}>
+                    <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                    {flowState === "checking" ? "Checking…" : "Check Status"}
+                  </Button>
+                )}
+              </div>
             )}
-          </div>
+          </>
         )}
       </CardContent>
     </Card>

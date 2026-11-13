@@ -281,13 +281,33 @@ action, or a management command.
 
 `apps/bookings/storage.py` defines a `StorageBackend` protocol with
 three implementations (`LocalStorageBackend`, `S3StorageBackend`,
-`CloudinaryStorageBackend`) and `get_storage_backend()`, which reads
-`STORAGE_PROVIDER` and returns the matching one. Every attachment
-records which provider it was actually saved under
-(`ProjectAttachment.storage_provider`), so a file uploaded before an
-admin switches providers still resolves correctly afterward. Neither
-`services.py` nor `views.py` imports `boto3` or `cloudinary` directly —
-only `storage.py` does, which is the entire point of the abstraction.
+`CloudinaryStorageBackend`) and `get_storage_backend(provider=None)`.
+
+Which provider is *active* is an admin setting, not an environment
+variable: `StorageConfiguration.active_provider` (Admin → Storage
+Settings, with its credentials) decides where new uploads go, so it can
+be switched without a deployment. `STORAGE_PROVIDER` and the `AWS_*` /
+`CLOUDINARY_*` variables only seed that row the first time the database
+is migrated (`apps/configuration/migrations/0002_seed_from_env.py`), and
+are the fallback if the configuration table can't be read.
+
+Every stored file records where it was actually saved
+(`storage_provider` and `storage_key` on `ProjectAttachment`; a
+delivery's files are attachments too). Anything touching an *existing* file —
+deleting it, producing a download link — calls
+`get_storage_backend(that_file.storage_provider)`, so a file uploaded
+before an admin switches providers is still found where it lives.
+Downloads always go through an authenticated endpoint that forces
+`Content-Disposition: attachment`: local files are streamed by Django,
+S3 and Cloudinary files are handed out as short-lived presigned URLs.
+Neither `services.py` nor `views.py` imports `boto3` or `cloudinary`
+directly — only `storage.py` does, which is the entire point of the
+abstraction.
+
+Site branding images (logo, favicon, ...) are the one public exception:
+they are uploaded under `site-config/` and served without
+authentication by `config/views.py::serve_site_asset`, which refuses any
+path that normalises out of that prefix.
 
 ## Bugs caught by actually running this
 
@@ -330,3 +350,167 @@ milestone view is a section of the order page, not a destination you
 navigate to separately). A dedicated `GET .../timeline/` API endpoint
 still exists independently (paginated, for a booking with a long
 history), it's just consumed inline rather than routed to its own URL.
+
+---
+
+# Part 6: Razorpay Payment Foundation
+
+## How a payment moves
+
+1. The customer opens `/bookings/<id>/payment`. The page asks the
+   backend for the **summary** (`GET /api/payments/bookings/<id>/summary/`)
+   and shows it as given: the totals, the advance/final split
+   (`advance_percent` / `final_percent`), the progress, and whether
+   *this viewer* may pay. The browser recalculates nothing.
+2. **Pay** calls `POST .../advance/order/` (or `.../final/order/`). The
+   backend freezes the agreed price once (`ProjectPriceSnapshot`, so a
+   later catalog price change cannot move a payment in flight), works
+   out the amount in `Decimal`, converts it to paise in `money.py`,
+   creates the Razorpay order, and returns the order id, the amount and
+   the **public** Key ID.
+3. Razorpay Checkout opens. Its success callback hands the
+   `(order_id, payment_id, signature)` triple to `POST .../verify/`. The
+   backend checks the signature, then fetches the payment from Razorpay
+   and compares order, amount, currency and status before it records
+   anything as paid. A Checkout "success" in the browser means "now go
+   verify", never "paid".
+4. Razorpay's **webhook** (`POST /api/payments/webhook/`) is the second,
+   independent source of truth — it still records a payment when the
+   customer closes the tab right after paying. Verification and webhook
+   go through the same state machine (`payments/lifecycle.py`) and are
+   both idempotent: verifying twice is harmless, and each webhook is
+   recorded once, keyed on Razorpay's `x-razorpay-event-id`
+   (`WebhookEvent`).
+
+Payment instrument data (card, UPI, bank details) is never stored: only
+identifiers, amounts and statuses. The Key *Secret* and the webhook
+secret live only in `PaymentConfiguration` (encrypted at rest with
+`CONFIGURATION_ENCRYPTION_KEY`) and never reach the browser; the Key ID
+comes back in each order response rather than from a build-time
+`NEXT_PUBLIC_` variable, so switching Sandbox/Live needs no redeploy.
+
+## Money rules
+
+- All amounts are `Decimal`; paise only exist at the Razorpay boundary
+  (`money.to_paise`). A payment is **advance 50% / final 50%**
+  (`PaymentCalculationService.ADVANCE_PERCENT`); the frontend reads the
+  split from the summary and never hard-codes it.
+- Razorpay refuses orders under 100 paise (`money.MIN_ORDER_PAISE`).
+  Both halves of the split must clear it *before* a price is frozen, so
+  a package priced too low is reported as "not payable" instead of being
+  frozen into a snapshot that could never be paid.
+- One currency is used for every package. It comes from Payment
+  Settings, is limited to two-decimal currencies, and fails closed if
+  the stored value is anything else.
+- The database backs the rules the code states: amounts must be
+  positive (`CheckConstraint`s) and a payment has at most one *live*
+  order (`unique_active_order_per_payment`), so two near-simultaneous
+  clicks cannot both create one.
+
+## Setting up Razorpay
+
+1. In **Admin → Payment Settings** enter the Key ID, Key secret and
+   Webhook secret, choose **Sandbox** (test keys, `rzp_test_…`) or
+   **Live** (`rzp_live_…`), and turn payments on only once a
+   Sandbox checkout has worked end to end. The `RAZORPAY_*` variables in
+   `backend/.env.example` only seed the first row on `migrate`.
+2. In the Razorpay Dashboard add a webhook pointing at
+   `https://<your-api-host>/api/payments/webhook/` with the same
+   secret, and subscribe it to `payment.authorized`, `payment.captured`,
+   `payment.failed`, `refund.created`, `refund.processed` and
+   `refund.failed`. (`order.paid` is accepted and recorded but not acted
+   on, so subscribing to it is optional; any other event is recorded as
+   "unhandled" and ignored.) In Codespaces the forwarded API port must be
+   public for Razorpay to reach it.
+3. Set **Payment Capture to Automatic** in the Dashboard. This app never
+   calls Razorpay's capture endpoint, and it counts a payment as paid
+   only once Razorpay reports it *captured*. Under manual capture every
+   customer payment would stay "authorized" — the project would never
+   show as paid — until Razorpay refunded it automatically after its
+   capture window. Capture mode is an account-level Razorpay setting, so
+   the app documents it here rather than trying to override it per
+   order.
+
+## Keeping payments honest: reconciliation and manual review
+
+A webhook can be lost and a browser can drop mid-verification, so a
+payment can drift from what Razorpay holds. Two things look for that,
+and **neither changes a status or an amount** — they only record, and a
+person decides:
+
+- `python manage.py reconcile_payments` checks the payments that have been
+  waiting a while (default: untouched for 30 minutes, newer than 7 days,
+  at most 100 a run) against Razorpay. Schedule it, for example every
+  15 minutes from cron or the platform's scheduled-job feature:
+  `*/15 * * * * cd /app/backend && python manage.py reconcile_payments`.
+  A disagreement writes a `RECONCILIATION_MISMATCH` audit event and sets
+  `Payment.needs_review`; a clean check logs nothing, so a frequent
+  schedule does not flood the audit trail.
+- The same flag is set the moment a verification, a webhook or a refund
+  report does not add up: an amount or currency that differs from the
+  order, a status change the state machine forbids, a refund that
+  contradicts what is recorded, or more than one paid order for the
+  same payment.
+
+Admins work the queue in **Admin → Payments → Needs review**: *Details*
+shows the Razorpay orders, transactions, refunds and the full audit
+trail; *Check with Razorpay* re-runs the comparison for that payment;
+*Mark reviewed* clears the flag and **requires a written note**. Each of
+those actions is recorded with the admin's identity. The Django admin
+shows the same models read-only, and `PaymentEvent` rows are append-only
+(saving over or deleting one raises).
+
+## Who sees what
+
+- **Customer / Admin** get the full status and summary shapes.
+- **Assigned developer** gets a narrower shape from the same endpoints
+  (`DeveloperPaymentStatus` / `DeveloperPaymentSummary`): which phases
+  are paid and their status, with no amounts, currency, payment ids,
+  gateway state or failure detail. They have no payment page;
+  `RequireRole` sends them to `/access-denied`. The allow-list is `_sees_financial_detail` in
+  `payments/views.py`, so a role added later sees the narrow shape until
+  someone adds it on purpose.
+- A customer-facing failure message is always a fixed, generic
+  sentence. The technical detail (Razorpay's error text, codes) goes
+  only into the admin-only audit event metadata.
+
+## Operations
+
+- `NUM_PROXIES` (production, default 1) is how many reverse proxies sit
+  in front of Django. DRF's per-address throttles read the
+  `X-Forwarded-For` entry that many hops from the end; with it unset a
+  caller could dodge a throttle by sending its own header. Raise it if a
+  CDN or load balancer sits in front of nginx.
+- Throttles: `payment_action` 20/min per user on order creation,
+  verification and the admin Razorpay check; `payment_webhook` 300/min
+  per calling address (its own scope so a busy day cannot make Razorpay's
+  retries get refused). Both are in `REST_FRAMEWORK` in
+  `config/settings/base.py`.
+
+## Known items carried forward on purpose (Part 6)
+
+- **A refunded payment is a dead end for the customer.** `REFUNDED` is a
+  terminal state: the booking will not accept a new payment for that
+  phase and the page tells the customer to contact support. Refund
+  initiation, wallet credit and anything that moves money back is a
+  later part; this one only records refunds Razorpay reports.
+- **The bundled nginx and the Admin Panel share `/admin/`.**
+  `deployment/nginx/nginx.conf` sends every `/admin/` request to Django
+  (the built-in Django admin is mounted there), but the Next.js Admin
+  Panel's pages (`/admin/payments`, `/admin/payment-settings`, …) live
+  under the same prefix, so behind that nginx config they would reach
+  Django and 404. It predates this part and the fix changes a URL
+  Part 1 documented (mount the Django admin somewhere else, such as
+  `django-admin/`, and change the nginx `location` to match), so it is
+  recorded here rather than done silently. Local development and
+  Codespaces are unaffected: Next.js serves `/admin/*` itself and only
+  `/api/*` is proxied.
+- **`WebhookEvent.payload` keeps Razorpay's payload as received**, which
+  for payment events can include the payer's email and phone. It is only
+  reachable by admins; how long to keep it is a deployment decision.
+- **Razorpay's live API cannot be reached from the development
+  sandbox this part was built in.** Every Razorpay call is covered by
+  tests against a faked client, and the signature and webhook checks run
+  against Razorpay's real HMAC scheme, but a Sandbox checkout against
+  real test keys still has to be done once by whoever configures the
+  account (step 1 above) before payments are switched on.

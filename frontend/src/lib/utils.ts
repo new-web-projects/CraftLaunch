@@ -31,3 +31,34 @@ export function getSafeRedirect(next: string | null | undefined, fallback: strin
   }
   return next;
 }
+
+/**
+ * The one way a money amount is shown anywhere in the app. Amounts
+ * arrive from the backend as decimal strings ("1000.00") already in
+ * the currency named alongside them, so this only formats — it never
+ * converts or recalculates (the payment pages' rule: display
+ * backend-provided figures, never derive them).
+ *
+ * Intl supplies the right symbol and grouping for every ISO 4217
+ * code the backend can send (₹, $, €, £, A$, CA$ …) instead of the
+ * hand-rolled "INR → ₹, anything else → code" that four components
+ * each carried their own, slightly different copy of, and that two
+ * package views short-circuited with a literal "$". Always two
+ * decimals: these are payable amounts, not marketing round numbers.
+ * An unparseable amount or an unknown currency code falls back to
+ * showing exactly what was received rather than throwing in render.
+ */
+export function formatMoney(amount: string | number, currency: string, locale?: string): string {
+  const value = typeof amount === "number" ? amount : Number(amount);
+  if (!Number.isFinite(value)) return `${currency} ${amount}`.trim();
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(value);
+  } catch {
+    return `${currency} ${value.toFixed(2)}`;
+  }
+}

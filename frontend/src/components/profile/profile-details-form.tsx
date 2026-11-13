@@ -86,8 +86,7 @@ export function ProfileDetailsForm({ user }: { user: AuthUser }) {
         <Label htmlFor="profile_picture_url">Profile picture URL</Label>
         <Input id="profile_picture_url" placeholder="https://…" {...register("profile_picture_url")} />
         <p className="text-xs text-muted-foreground">
-          Direct upload arrives once file storage (S3/Cloudinary) is wired up in a later part —
-          paste a URL for now.
+          A link to an image hosted elsewhere. Uploading a picture directly isn&apos;t available yet.
         </p>
       </div>
 

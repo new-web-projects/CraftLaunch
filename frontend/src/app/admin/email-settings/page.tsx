@@ -71,7 +71,7 @@ export default function EmailSettingsPage() {
   return (
     <SettingsPageShell
       title="Email Settings"
-      description="SMTP delivery for verification, password-reset, and notification emails."
+      description="SMTP delivery for verification and password-reset emails. Until an SMTP host is saved here, the server's own mail settings are used."
       status={status}
       saving={saving}
       saved={saved}

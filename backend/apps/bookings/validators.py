@@ -6,13 +6,73 @@ services.py without importing DRF, and testable in isolation.
 """
 
 import re
+import unicodedata
 from datetime import date, timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
-NAME_RE = re.compile(r"^[\w][\w\s&.,'\-]{1,148}[\w.,)]$", re.UNICODE)
+# Business / website names: 2-150 characters; letters, numbers and
+# underscore anywhere, plus spaces and & . , ' - in the middle; a name
+# may not start with punctuation and may end only in a word character,
+# "." "," or ")".
+#
+# "Letters" is Unicode-wide and includes combining marks (categories
+# Mn / Mc / Me). The marks matter: Devanagari, Tamil, Thai, Arabic with
+# diacritics and decomposed Latin ("e" + U+0301) all spell ordinary
+# words with them — "हिंदी" ends in a vowel sign, a spacing mark — and a
+# plain \w class rejects every one, which on an India-first marketplace
+# means a customer couldn't enter their own business name. Python's re
+# has no \p{...} classes, so the rule is a small function over
+# unicodedata categories. The frontend's booking form uses the
+# equivalent \p{L}\p{M}\p{N} regex; shared/contracts/
+# name-validation.json holds the accept/reject vectors both test suites
+# run, which is what keeps the two from drifting apart again (the
+# frontend used to use ASCII-only \w and rejected "Café Müller").
+#
+# Accepting marks must not become accepting "zalgo" text — one letter
+# buried under a tower of stacked accents, which overflows whatever
+# renders the name. Real scripts stack at most three or four marks on a
+# base letter (Arabic with full vowelling, Tibetan, Thai with a tone
+# mark), so a run of more than NAME_MAX_MARKS_IN_A_ROW is refused.
+NAME_MIN_LENGTH = 2
+NAME_MAX_LENGTH = 150
+NAME_MAX_MARKS_IN_A_ROW = 4
+_NAME_PUNCTUATION_INSIDE = "&.,'-"
+_NAME_PUNCTUATION_AT_END = ".,)"
+
+
+def _is_name_start_char(ch: str) -> bool:
+    return ch == "_" or unicodedata.category(ch)[0] in ("L", "N")
+
+
+def _is_name_word_char(ch: str) -> bool:
+    return ch == "_" or unicodedata.category(ch)[0] in ("L", "M", "N")
+
+
+def _longest_run_of_marks(value: str) -> int:
+    longest = run = 0
+    for ch in value:
+        run = run + 1 if unicodedata.category(ch)[0] == "M" else 0
+        longest = max(longest, run)
+    return longest
+
+
+def is_valid_name(value: str) -> bool:
+    """Whether `value` (already stripped) is an acceptable business or
+    website name — the one definition both validators below use."""
+    if not NAME_MIN_LENGTH <= len(value) <= NAME_MAX_LENGTH:
+        return False
+    first, middle, last = value[0], value[1:-1], value[-1]
+    if not _is_name_start_char(first):
+        return False
+    if not (_is_name_word_char(last) or last in _NAME_PUNCTUATION_AT_END):
+        return False
+    if not all(_is_name_word_char(ch) or ch.isspace() or ch in _NAME_PUNCTUATION_INSIDE for ch in middle):
+        return False
+    return _longest_run_of_marks(value) <= NAME_MAX_MARKS_IN_A_ROW
+
 
 MIN_DELIVERY_LEAD_DAYS = 3
 MAX_DELIVERY_LEAD_DAYS = 365
@@ -22,7 +82,7 @@ def validate_business_name(value: str) -> None:
     value = (value or "").strip()
     if len(value) < 2:
         raise ValidationError("Business name must be at least 2 characters.")
-    if not NAME_RE.match(value):
+    if not is_valid_name(value):
         raise ValidationError(
             "Business name may only contain letters, numbers, spaces and & . , ' -"
         )
@@ -32,7 +92,7 @@ def validate_website_name(value: str) -> None:
     value = (value or "").strip()
     if len(value) < 2:
         raise ValidationError("Website name must be at least 2 characters.")
-    if not NAME_RE.match(value):
+    if not is_valid_name(value):
         raise ValidationError(
             "Website name may only contain letters, numbers, spaces and & . , ' -"
         )

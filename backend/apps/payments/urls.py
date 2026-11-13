@@ -42,6 +42,17 @@ urlpatterns = [
     path("history/", views.PaymentHistoryView.as_view(), name="history"),
     # Admin
     path("admin/payments/", views.AdminPaymentListView.as_view(), name="admin-payment-list"),
+    path("admin/payments/<uuid:pk>/", views.AdminPaymentDetailView.as_view(), name="admin-payment-detail"),
+    path(
+        "admin/payments/<uuid:pk>/reconcile/",
+        views.AdminPaymentReconcileView.as_view(),
+        name="admin-payment-reconcile",
+    ),
+    path(
+        "admin/payments/<uuid:pk>/resolve-review/",
+        views.AdminPaymentResolveReviewView.as_view(),
+        name="admin-payment-resolve-review",
+    ),
     # Razorpay calls this directly — no auth, signature-verified internally.
     path("webhook/", views.RazorpayWebhookView.as_view(), name="webhook"),
 ]

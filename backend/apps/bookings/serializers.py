@@ -283,6 +283,25 @@ class CustomerRequirementInputSerializer(serializers.Serializer):
     priority = serializers.ChoiceField(choices=CustomerRequirement.Priority.choices, required=False)
 
 
+class BookingUpdateSerializer(serializers.Serializer):
+    """Input shape for PATCH /api/bookings/<uuid>/ — only the brief
+    fields a customer may edit. Everything else a booking carries
+    (status, package, submitted_at, the nested collections) is simply
+    not accepted here, so it can't be written through this endpoint.
+    Content rules and the which-statuses-may-edit rule live in
+    BookingService.update_booking, shared with creation."""
+
+    website_name = serializers.CharField(max_length=150, required=False)
+    business_name = serializers.CharField(max_length=150, required=False)
+    business_type = serializers.ChoiceField(choices=Booking.BusinessType.choices, required=False)
+    description = serializers.CharField(required=False)
+    preferred_delivery_date = serializers.DateField(required=False, allow_null=True)
+    reference_links = ReferenceLinkSerializer(many=True, required=False)
+
+    def validate_reference_links(self, value):
+        return [dict(link) for link in value]
+
+
 class BookingCreateSerializer(serializers.Serializer):
     """
     Write-only input shape for POST /api/bookings/. Delegates the

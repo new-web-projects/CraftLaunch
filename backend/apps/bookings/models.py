@@ -217,7 +217,19 @@ class CustomerRequirement(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ["-priority", "created_at"]
+        # Highest priority first, then oldest first. Not "-priority":
+        # that sorts the stored *strings* — MEDIUM, LOW, HIGH — which put
+        # High-priority requirements last on every booking page.
+        ordering = [
+            models.Case(
+                models.When(priority="HIGH", then=0),
+                models.When(priority="MEDIUM", then=1),
+                models.When(priority="LOW", then=2),
+                default=3,
+                output_field=models.IntegerField(),
+            ),
+            "created_at",
+        ]
 
     def __str__(self):
         return self.title
@@ -317,8 +329,11 @@ class BookingTimeline(models.Model):
 
 
 class BookingNote(models.Model):
-    """A comment on a booking — either visible to the customer, or
-    `is_internal=True` for admin/developer-only discussion."""
+    """A comment on a booking — either visible to the project's
+    participants, or `is_internal=True` for admin-only discussion:
+    only staff can write one and only staff can read one (an assigned
+    developer can do neither — see BookingNoteListCreateView and
+    BookingDetailSerializer.get_notes)."""
 
     booking = models.ForeignKey(Booking, on_delete=models.CASCADE, related_name="notes")
     author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { ExternalLink, PackageCheck } from "lucide-react";
+import { Download, ExternalLink, PackageCheck } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,7 +10,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyState } from "@/components/shared/states";
-import type { BookingDetail, SubmitDeliveryInput } from "@/types/bookings";
+import { bookingsApi } from "@/lib/bookings-api";
+import { ApiError } from "@/types/auth";
+import type { BookingDetail, ProjectAttachment, SubmitDeliveryInput } from "@/types/bookings";
 
 const DELIVERABLE_STATUSES = new Set(["waiting_for_customer", "ready_for_delivery"]);
 
@@ -37,6 +39,8 @@ export function DeliveryPanel({
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
 
   const showSubmitForm = canDeliver && DELIVERABLE_STATUSES.has(booking.status.code);
 
@@ -65,14 +69,34 @@ export function DeliveryPanel({
     }
   };
 
+  // Delivered files are the whole point of a delivery, so they have to
+  // be fetchable: the download goes through the authenticated API
+  // endpoint (a file has no public URL), same as the Files list.
+  const handleDownload = async (file: ProjectAttachment) => {
+    setFileError(null);
+    setDownloadingId(file.id);
+    try {
+      await bookingsApi.downloadAttachment(booking.id, file.id, file.original_filename);
+    } catch (err) {
+      setFileError(err instanceof ApiError ? err.message : "Couldn't download that file. Please try again.");
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  // Its own error, shown beside the Accept button: the shared `error`
+  // above is only displayed inside the developer's submit form, which the
+  // customer who accepts never sees — a refused acceptance used to fail
+  // in silence.
   const [accepting, setAccepting] = useState(false);
+  const [acceptError, setAcceptError] = useState<string | null>(null);
   const handleAccept = async () => {
     setAccepting(true);
-    setError(null);
+    setAcceptError(null);
     try {
       await onAcceptDelivery();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't accept the delivery.");
+      setAcceptError(err instanceof Error ? err.message : "Couldn't accept the delivery.");
     } finally {
       setAccepting(false);
     }
@@ -108,23 +132,39 @@ export function DeliveryPanel({
             </div>
           )}
           {booking.delivery.files.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {booking.delivery.files.map((file) => (
-                <Badge key={file.id} variant="secondary" className="text-xs">
-                  {file.original_filename}
-                </Badge>
-              ))}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap gap-1.5">
+                {booking.delivery.files.map((file) => (
+                  <Button
+                    key={file.id}
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="h-7 gap-1.5 text-xs"
+                    disabled={downloadingId === file.id}
+                    aria-label={`Download ${file.original_filename}`}
+                    onClick={() => handleDownload(file)}
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    {file.original_filename}
+                  </Button>
+                ))}
+              </div>
+              {fileError && <p className="text-sm text-destructive">{fileError}</p>}
             </div>
           )}
 
           {canAcceptOrRevise && !booking.delivery.accepted_at && (
-            <div className="flex gap-2 pt-2">
-              <Button size="sm" onClick={handleAccept} disabled={accepting}>
-                {accepting ? "Accepting…" : "Accept Delivery"}
-              </Button>
-              <Button size="sm" variant="outline" onClick={onRequestRevisionClick}>
-                Request Revision
-              </Button>
+            <div className="space-y-2 pt-2">
+              <div className="flex gap-2">
+                <Button size="sm" onClick={handleAccept} disabled={accepting}>
+                  {accepting ? "Accepting…" : "Accept Delivery"}
+                </Button>
+                <Button size="sm" variant="outline" onClick={onRequestRevisionClick}>
+                  Request Revision
+                </Button>
+              </div>
+              {acceptError && <p className="text-sm text-destructive">{acceptError}</p>}
             </div>
           )}
         </div>

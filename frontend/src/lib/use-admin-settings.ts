@@ -50,7 +50,11 @@ export function useAdminSettings<T>(getter: () => Promise<T>, updater: (data: Pa
       setSaved(true);
       return result;
     } catch (err) {
-      setSaveError(err instanceof ApiError ? err.body.detail ?? "Save failed." : "Save failed.");
+      // err.message, not err.body.detail: a rule the backend rejects a
+      // field for (e.g. "Live mode needs a live key ID") comes back keyed
+      // by field name with no `detail`, and reading only `detail` turned
+      // every such rejection into an unexplained "Save failed.".
+      setSaveError(err instanceof ApiError ? err.message : "Save failed.");
       throw err;
     } finally {
       setSaving(false);

@@ -24,11 +24,24 @@ TRANSITIONS: dict[str, set[str]] = {
     "CAPTURED": {"REFUNDED", "PARTIALLY_REFUNDED"},
     # Every non-terminal failure-ish state can retry — a new
     # PaymentOrder gets created against the same Payment row, which is
-    # what actually drives this edge (see PaymentOrderService).
-    "FAILED": {"ORDER_CREATED"},
-    "VERIFICATION_FAILED": {"ORDER_CREATED"},
-    "CANCELLED": {"ORDER_CREATED"},
-    "EXPIRED": {"ORDER_CREATED"},
+    # what actually drives the ORDER_CREATED edge (see
+    # PaymentOrderService).
+    #
+    # They can ALSO still move forward to PENDING / AUTHORIZED /
+    # CAPTURED, because "failed" is a statement about one *attempt*,
+    # not about the order: Razorpay Checkout lets a customer retry
+    # inside the same modal after a failed attempt (a declined card,
+    # then UPI), and the retry can succeed on the very same order —
+    # and a transient verification error (Razorpay briefly
+    # unreachable) says nothing about whether the money moved. When
+    # verified evidence of a successful payment arrives, refusing it
+    # because an earlier attempt failed would leave a customer who
+    # genuinely paid showing as unpaid forever. A rejected edge here is
+    # not a safe default for money — it silently discards it.
+    "FAILED": {"ORDER_CREATED", "PENDING", "AUTHORIZED", "CAPTURED"},
+    "VERIFICATION_FAILED": {"ORDER_CREATED", "PENDING", "AUTHORIZED", "CAPTURED"},
+    "CANCELLED": {"ORDER_CREATED", "PENDING", "AUTHORIZED", "CAPTURED"},
+    "EXPIRED": {"ORDER_CREATED", "PENDING", "AUTHORIZED", "CAPTURED"},
     "PARTIALLY_REFUNDED": {"REFUNDED"},
 }
 
@@ -46,6 +59,10 @@ def is_valid_transition(from_status: str, to_status: str) -> bool:
 
 
 def describe_invalid_transition(from_status: str, to_status: str) -> str:
+    # str() so a TextChoices member (what the services pass in) reads as
+    # its plain value rather than "Payment.Status.CAPTURED" in the
+    # message a customer or admin ends up seeing.
+    from_status, to_status = str(from_status), str(to_status)
     if from_status in TERMINAL_STATUSES:
         return f"Payment status {from_status!r} is final and cannot be changed further."
     return f"Cannot move a payment from {from_status!r} to {to_status!r} directly."

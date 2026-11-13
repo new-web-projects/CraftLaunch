@@ -71,7 +71,13 @@ class SiteConfiguration(SingletonModel, TimeStampedModel):
     default_language = models.CharField(max_length=10, default="en")
     timezone = models.CharField(max_length=64, default="UTC")
     date_format = models.CharField(max_length=20, default="DD/MM/YYYY")
-    currency = models.CharField(max_length=3, default="INR")
+    # No currency field on purpose. There used to be one here, next to
+    # PaymentConfiguration.default_currency, and the two were free to
+    # disagree: this one drove nothing, while the payment one is what
+    # customers are actually charged in — so a site could display "$"
+    # prices and bill in rupees. The currency is a payments decision,
+    # configured once in PaymentConfiguration and read everywhere
+    # through services.get_pricing_currency().
 
     # Contact
     contact_email = models.EmailField(blank=True, default="")
@@ -208,11 +214,34 @@ class EmailConfiguration(SingletonModel, TimeStampedModel):
         return "Email Configuration"
 
 
+# The currencies the platform can quote and charge in. Every one has a
+# 2-decimal minor unit (paise, cents, pence), which is what
+# apps.payments.money.PAISE_PER_RUPEE = 100 assumes when it turns a
+# price into Razorpay's integer amount — a zero- or three-decimal
+# currency (JPY, KWD) would be silently mis-scaled by 100x / 10x, so
+# they are excluded rather than "supported" wrongly. Adding a currency
+# here means checking its minor-unit ratio first. The admin settings
+# page and the General/Payment copy mirror this list by hand
+# (frontend/src/app/admin/payment-settings/page.tsx).
+SUPPORTED_CURRENCIES = ("INR", "USD", "EUR", "GBP", "AUD", "CAD")
+CURRENCY_CHOICES = [(code, code) for code in SUPPORTED_CURRENCIES]
+
+
 class PaymentConfiguration(SingletonModel, TimeStampedModel):
-    """Razorpay credentials and mode. Configuration only, per Part 4's
-    spec — no payment-taking code reads this yet. is_enabled defaults
-    to False on purpose: saving credentials here should never be what
-    silently turns payments on for the live site."""
+    """Razorpay credentials and mode — the one place the payment
+    gateway is configured. apps.payments' RazorpayClientFactory reads
+    this on every Razorpay call, so is_enabled here is the gateway's
+    master switch. It defaults to False on purpose: saving credentials
+    should never be what silently turns payments on for the live site.
+
+    Not to be confused with FeatureFlags.payments_enabled, which
+    decides whether the *project lifecycle* requires payment (a
+    project can only start once its advance is captured, and only
+    complete once its final payment is). The two are deliberately
+    separate switches — the gateway can be on while projects are still
+    free — but the flag may only be on while this gateway is ready
+    (is_ready), since otherwise nobody could pay and no project could
+    ever start or finish. The admin serializers enforce that."""
 
     class Mode(models.TextChoices):
         SANDBOX = "SANDBOX", "Sandbox"
@@ -221,7 +250,11 @@ class PaymentConfiguration(SingletonModel, TimeStampedModel):
     razorpay_key_id = models.CharField(max_length=255, blank=True, default="")
     razorpay_key_secret = EncryptedTextField(blank=True, default="")
     razorpay_webhook_secret = EncryptedTextField(blank=True, default="")
-    default_currency = models.CharField(max_length=3, default="INR")
+    # The one currency every package price is quoted in and every
+    # payment is charged in (see SUPPORTED_CURRENCIES). Snapshots copy
+    # it at the moment a booking first becomes payable, so changing it
+    # later never re-prices a project that is already under way.
+    default_currency = models.CharField(max_length=3, choices=CURRENCY_CHOICES, default="INR")
     mode = models.CharField(max_length=10, choices=Mode.choices, default=Mode.SANDBOX)
     is_enabled = models.BooleanField(default=False)
 
@@ -231,6 +264,14 @@ class PaymentConfiguration(SingletonModel, TimeStampedModel):
     class Meta:
         verbose_name = "Payment Configuration"
 
+    @property
+    def is_ready(self) -> bool:
+        """Whether a Razorpay call could actually be made with this
+        configuration: switched on, and both API credentials present.
+        The single definition of "usable gateway" — the payments app's
+        client factory and the admin-save validation both use it."""
+        return bool(self.is_enabled and self.razorpay_key_id and self.razorpay_key_secret)
+
     def __str__(self):
         return f"Payment Configuration ({self.mode})"
 
@@ -239,7 +280,20 @@ class FeatureFlags(SingletonModel, TimeStampedModel):
     """Coarse, site-wide on/off switches. Per-user or percentage
     rollout flags are a different (and heavier) feature than what
     Part 4 asked for — this is deliberately just booleans an admin
-    flips, read the same way on every request via services.py."""
+    flips, read the same way on every request via services.py.
+
+    What the backend actually enforces today: booking_enabled (new
+    bookings are refused) and payments_enabled (project start and
+    delivery acceptance require the matching payment — see
+    PaymentConfiguration for how it relates to the gateway switch).
+    The rest are stored and published to the frontend through the
+    public config endpoint, but nothing in the backend acts on them
+    yet: registration_enabled and the two *_signup_enabled flags do
+    not block signup, maintenance_mode only drives the admin
+    dashboard banner, and blog / reviews / support belong to parts
+    that haven't been built. The admin UI words each toggle
+    accordingly so nobody assumes a switch protects something it
+    doesn't."""
 
     blog_enabled = models.BooleanField(default=True)
     booking_enabled = models.BooleanField(default=True)

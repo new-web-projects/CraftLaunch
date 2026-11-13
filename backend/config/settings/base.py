@@ -12,6 +12,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import environ
+from corsheaders.defaults import default_headers
 from django.utils.csp import CSP
 
 # backend/config/settings/base.py -> settings -> config -> backend (BASE_DIR)
@@ -178,6 +179,11 @@ REST_FRAMEWORK = {
         "login": "5/min",
         "password_reset": "3/hour",
         "payment_action": "20/min",
+        # Razorpay's server-to-server webhook, keyed by caller address.
+        # Its own scope (not the 100/hour anonymous default) because real
+        # payment events must not be refused on a busy day; see
+        # apps.payments.views.PaymentWebhookThrottle.
+        "payment_webhook": "300/min",
     },
 }
 
@@ -224,6 +230,21 @@ AUTH_COOKIE_SAMESITE = "Lax"
 # http, True everywhere else) — see development.py / production.py.
 
 CORS_ALLOW_CREDENTIALS = True  # the refresh cookie must survive a cross-origin request
+
+# The two details below only matter when the website and the API are on
+# different origins (a separately hosted frontend). Behind the Codespaces
+# proxy or nginx everything is one origin and neither is ever consulted,
+# which is how both went unnoticed — apps/bookings/tests/test_cors_contract.py
+# pins them.
+#
+# Request header: the frontend sends `Idempotency-Key` when it creates a
+# booking. It is not one of django-cors-headers' defaults, so without it
+# the browser's preflight refuses POST /api/bookings/ outright.
+CORS_ALLOW_HEADERS = (*default_headers, "idempotency-key")
+# Response header: the frontend tells a streamed file download from a cloud
+# download link by Content-Disposition, which a browser hides from a
+# cross-origin page unless the API exposes it.
+CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 
 
 # ---------------------------------------------------------------------------

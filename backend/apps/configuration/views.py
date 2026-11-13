@@ -75,7 +75,7 @@ class PublicConfigurationView(APIView):
                     "default_language": site.default_language,
                     "timezone": site.timezone,
                     "date_format": site.date_format,
-                    "currency": site.currency,
+                    "currency": services.get_pricing_currency(),
                     "contact_email": site.contact_email,
                     "support_email": site.support_email,
                     "support_phone": site.support_phone,
@@ -176,6 +176,12 @@ _ASSET_FIELDS = {
 
 _MAX_ASSET_SIZE_BYTES = 5 * 1024 * 1024  # 5MB — branding images, not booking attachments
 
+# Raster images only. These files are served publicly, from this site's
+# own origin when stored locally, so anything a browser would *execute*
+# when opened directly (HTML, and SVG — which can carry script) has to
+# stay out; the upload used to accept any file type at all.
+_ASSET_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp", "ico"}
+
 
 class SiteAssetUploadView(APIView):
     """POST /api/settings/site/assets/<asset>/ — asset is one of
@@ -203,6 +209,12 @@ class SiteAssetUploadView(APIView):
                 {"detail": f"File too large. Maximum is {_MAX_ASSET_SIZE_BYTES // (1024 * 1024)}MB."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        extension = upload.name.rsplit(".", 1)[-1].lower() if "." in upload.name else ""
+        if extension not in _ASSET_EXTENSIONS or not (upload.content_type or "").startswith("image/"):
+            return Response(
+                {"detail": f"Use an image file ({', '.join(sorted(_ASSET_EXTENSIONS))})."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         url_field, key_field = _ASSET_FIELDS[asset]
         site = SiteConfiguration.load()
@@ -211,9 +223,14 @@ class SiteAssetUploadView(APIView):
         backend = get_storage_backend()
         safe_name = upload.name.replace("/", "_").replace("\\", "_")
         storage_key = f"site-config/{asset}/{uuid.uuid4()}-{safe_name}"
-        stored = backend.save(storage_key, upload, upload.content_type or "application/octet-stream")
+        stored = backend.save(storage_key, upload, upload.content_type)
 
-        setattr(site, url_field, stored.url)
+        # Local storage reports a site-relative path (/media/...), which a
+        # browser on the *frontend's* origin would resolve against the
+        # wrong host. Persist an absolute URL pointing at this API.
+        public_url = request.build_absolute_uri(stored.url) if stored.url.startswith("/") else stored.url
+
+        setattr(site, url_field, public_url)
         setattr(site, key_field, stored.key)
         site.save(update_fields=[url_field, key_field, "updated_at"])
 
@@ -227,7 +244,7 @@ class SiteAssetUploadView(APIView):
             except Exception:
                 pass
 
-        return Response({"url": stored.url, "asset": asset}, status=status.HTTP_200_OK)
+        return Response({"url": public_url, "asset": asset}, status=status.HTTP_200_OK)
 
 
 class TestStorageConnectionView(APIView):
@@ -329,16 +346,7 @@ class TestEmailConnectionView(APIView):
 
     def _test_connection(self, config: EmailConfiguration) -> tuple[bool, str]:
         try:
-            connection = mail.get_connection(
-                backend="django.core.mail.backends.smtp.EmailBackend",
-                host=config.smtp_host,
-                port=config.smtp_port,
-                username=config.smtp_username or None,
-                password=config.smtp_password or None,
-                use_tls=config.use_tls,
-                use_ssl=config.use_ssl,
-                timeout=10,
-            )
+            connection = services.build_smtp_connection(config)
             connection.open()
             connection.close()
             return True, f"Connected to {config.smtp_host}:{config.smtp_port}."
@@ -347,20 +355,12 @@ class TestEmailConnectionView(APIView):
 
     def _send_test_email(self, config: EmailConfiguration, admin_user) -> tuple[bool, str]:
         try:
-            connection = mail.get_connection(
-                backend="django.core.mail.backends.smtp.EmailBackend",
-                host=config.smtp_host,
-                port=config.smtp_port,
-                username=config.smtp_username or None,
-                password=config.smtp_password or None,
-                use_tls=config.use_tls,
-                use_ssl=config.use_ssl,
-                timeout=10,
-            )
+            connection = services.build_smtp_connection(config)
+            site_name = services.get_site_configuration().website_name or "CraftLaunch"
             mail.send_mail(
-                subject="CraftLaunch — test email",
-                message="This is a test email from the CraftLaunch admin settings panel.",
-                from_email=config.sender_email or None,
+                subject=f"{site_name} — test email",
+                message=f"This is a test email from the {site_name} admin settings panel.",
+                from_email=services.format_sender(config) or None,
                 recipient_list=[admin_user.email],
                 connection=connection,
             )

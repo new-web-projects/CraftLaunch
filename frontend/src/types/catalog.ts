@@ -54,6 +54,8 @@ export interface PackageListItem {
   tier_display: string;
   service_category: ServiceCategory;
   starting_price: string;
+  /** ISO 4217 code `starting_price` is quoted — and charged — in. */
+  currency: string;
   delivery_days: number;
   revision_count: number;
   technologies: Technology[];

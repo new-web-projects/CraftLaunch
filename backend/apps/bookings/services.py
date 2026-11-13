@@ -133,6 +133,74 @@ class BookingService:
 
         return booking
 
+    # The brief fields a customer can edit after creation, and the
+    # statuses in which they still can. Once a developer has accepted
+    # the project the brief is what they agreed to build: from then on
+    # a customer adds requirements (additive, timestamped, visible) or
+    # sends a note rather than rewriting the description underneath
+    # them. An admin may still correct any project that isn't closed.
+    EDITABLE_FIELDS = (
+        "website_name", "business_name", "business_type", "description", "preferred_delivery_date", "reference_links",
+    )
+    CUSTOMER_EDITABLE_STATUSES = {"draft", "submitted", "awaiting_developer"}
+
+    @staticmethod
+    @transaction.atomic
+    def update_booking(booking: Booking, *, actor, changes: dict) -> Booking:
+        """Edits a booking's brief, under the same rules creating it
+        was held to. PATCH /api/bookings/<id>/ used to write straight
+        through a ModelSerializer, which meant none of this applied:
+        the name/date/link validators were bypassed (a name create
+        would have rejected could simply be PATCHed in), the brief
+        could be rewritten at any stage — mid-project, or after the
+        project was closed — leaving no trace on the timeline, and
+        `submitted_at` was writable."""
+        if booking.status.is_terminal:
+            raise ValidationError("This project is closed and can no longer be edited.")
+        if actor.role != "ADMIN" and booking.status.code not in BookingService.CUSTOMER_EDITABLE_STATUSES:
+            raise ValidationError(
+                "This project is already underway, so its details can't be edited. "
+                "Add a requirement or send a note instead."
+            )
+
+        # Validate only what actually changes: an unchanged preferred
+        # date that has since drifted inside the minimum lead time must
+        # not block fixing a typo in the name.
+        updates = {}
+        for field in BookingService.EDITABLE_FIELDS:
+            if field not in changes:
+                continue
+            value = changes[field]
+            if field in ("website_name", "business_name") and isinstance(value, str):
+                value = value.strip()
+            if value != getattr(booking, field):
+                updates[field] = value
+
+        if "website_name" in updates:
+            validators.validate_website_name(updates["website_name"])
+        if "business_name" in updates:
+            validators.validate_business_name(updates["business_name"])
+        if "preferred_delivery_date" in updates:
+            validators.validate_preferred_delivery_date(updates["preferred_delivery_date"])
+        if "reference_links" in updates:
+            validators.validate_reference_links(updates["reference_links"])
+
+        if not updates:
+            return booking
+
+        for field, value in updates.items():
+            setattr(booking, field, value)
+        booking.save(update_fields=[*updates, "updated_at"])
+
+        labels = ", ".join(field.replace("_", " ") for field in updates)
+        BookingTimeline.objects.create(
+            booking=booking,
+            event_type=BookingTimeline.EventType.REQUIREMENTS_UPDATED,
+            actor=actor,
+            description=f"Project details updated ({labels}).",
+        )
+        return booking
+
     @staticmethod
     @transaction.atomic
     def submit(booking: Booking, *, actor) -> Booking:
@@ -255,12 +323,18 @@ class BookingService:
         note = BookingNote.objects.create(
             booking=booking, author=author, content=content, is_internal=is_internal
         )
-        BookingTimeline.objects.create(
-            booking=booking,
-            event_type=BookingTimeline.EventType.NOTE_ADDED,
-            actor=author,
-            description="Internal note added." if is_internal else "Note added.",
-        )
+        # An internal note leaves no timeline entry. The timeline is
+        # shown to every participant including the customer, so an
+        # "Internal note added." line would announce that staff are
+        # discussing the project privately — the very thing the flag
+        # exists to keep out of their sight.
+        if not is_internal:
+            BookingTimeline.objects.create(
+                booking=booking,
+                event_type=BookingTimeline.EventType.NOTE_ADDED,
+                actor=author,
+                description="Note added.",
+            )
         return note
 
     @staticmethod
@@ -643,6 +717,13 @@ class AttachmentService:
     @staticmethod
     @transaction.atomic
     def upload(booking: Booking, *, uploaded_by, file, filename: str, content_type: str) -> ProjectAttachment:
+        # A closed project is a closed record: nobody — customer,
+        # developer or admin — adds files to it. CustomerRequirement
+        # already applies this same rule ("same guard as attachments");
+        # until now attachments didn't actually have it.
+        if booking.status.is_terminal:
+            raise ValidationError("This project is closed — files can no longer be added.")
+
         file_category = validators.validate_attachment(filename, file.size)
 
         backend = get_storage_backend()
@@ -670,7 +751,20 @@ class AttachmentService:
     @staticmethod
     @transaction.atomic
     def delete(attachment: ProjectAttachment, *, actor) -> None:
-        backend = get_storage_backend()
+        if attachment.booking.status.is_terminal:
+            raise ValidationError("This project is closed — files can no longer be removed.")
+        # A delivered file is part of the delivery record the customer
+        # is reviewing and accepting; deleting it would silently gut a
+        # delivery. To replace one, the developer submits the delivery
+        # again with different files.
+        if attachment.deliveries.exists():
+            raise ValidationError("This file is part of a delivery and can't be removed.")
+
+        # The provider this file was *saved* under, not whichever one is
+        # active now — see get_storage_backend. Using the active one
+        # after a provider switch would "delete" from the wrong place
+        # and orphan the real file.
+        backend = get_storage_backend(attachment.storage_provider)
         try:
             backend.delete(attachment.storage_key)
         except Exception:
@@ -688,3 +782,17 @@ class AttachmentService:
             actor=actor,
             description=f"Deleted {attachment.original_filename}.",
         )
+
+    @staticmethod
+    def resolve_download(attachment: ProjectAttachment) -> str | None:
+        """How to hand this file to a participant who has already
+        passed the booking-access check. Returns None when the file is
+        stored locally (the caller streams it from this server), or a
+        fresh, time-limited presigned URL for a cloud provider — made
+        per request and never stored, so a link can't outlive the
+        access check that produced it. Resolved against the file's own
+        recorded provider, not the currently active one."""
+        if attachment.storage_provider == "LOCAL":
+            return None
+        backend = get_storage_backend(attachment.storage_provider)
+        return backend.download_url(attachment.storage_key, attachment.original_filename)

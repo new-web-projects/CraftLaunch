@@ -132,8 +132,8 @@ export default function BrandSettingsPage() {
           {errors.accent_color && <p className="text-xs text-destructive">{errors.accent_color.message}</p>}
         </Field>
         <p className="text-xs text-muted-foreground">
-          Changing these values here updates the stored configuration; applying them to the live
-          site theme is a follow-up piece (see docs/ARCHITECTURE.md).
+          Colors are applied to the site on the next page load. Text colors aren&apos;t adjusted
+          automatically, so a very light color can make text on it hard to read.
         </p>
       </div>
     </SettingsPageShell>

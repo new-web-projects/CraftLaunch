@@ -9,6 +9,8 @@ Neon credentials happen to be in the developer's .env.
 Run with: DJANGO_SETTINGS_MODULE=config.settings.test
 """
 
+import tempfile
+
 from .base import *  # noqa: F401,F403
 from .base import env
 
@@ -29,6 +31,15 @@ DATABASES = {
 }
 
 CORS_ALLOWED_ORIGINS = ["http://localhost:3000"]
+
+# Attachment tests really upload files. Pointing MEDIA_ROOT at the real
+# backend/media folder (the base setting) meant every test run left
+# files behind in the working tree — and a test that reads a file back
+# could pass or fail on whatever an earlier run left there. A private
+# temp directory, removed when the test process exits, keeps runs
+# hermetic.
+_TEST_MEDIA_DIR = tempfile.TemporaryDirectory(prefix="craftlaunch-test-media-")
+MEDIA_ROOT = _TEST_MEDIA_DIR.name
 
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 
@@ -56,5 +67,6 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": [],
     "DEFAULT_THROTTLE_RATES": {
         "anon": None, "user": None, "login": None, "password_reset": None, "payment_action": None,
+        "payment_webhook": None,
     },
 }

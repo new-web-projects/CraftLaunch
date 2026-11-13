@@ -8,19 +8,30 @@ from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
+from apps.accounts.models import Role
 from apps.accounts.permissions import IsAdminRole, IsCustomer
 from apps.bookings.models import Booking
 
 from .models import Payment
 from .serializers import (
+    AdminPaymentDetailSerializer,
     AdminPaymentSerializer,
+    DeveloperPaymentStatusSerializer,
+    DeveloperPaymentSummarySerializer,
     PaymentHistoryItemSerializer,
     PaymentOrderResponseSerializer,
     PaymentSerializer,
     PaymentVerifySerializer,
     ProjectPaymentSummarySerializer,
+    ReviewResolveSerializer,
 )
-from .services import PaymentCalculationService, PaymentOrderService, PaymentVerificationService, WebhookService
+from .services import (
+    PaymentCalculationService,
+    PaymentOrderService,
+    PaymentVerificationService,
+    ReconciliationService,
+    WebhookService,
+)
 
 
 def _django_validation_to_drf(exc: DjangoValidationError) -> DRFValidationError:
@@ -40,6 +51,34 @@ class PaymentActionThrottle(SimpleRateThrottle):
         if not request.user or not request.user.is_authenticated:
             return None
         return self.cache_format % {"scope": self.scope, "ident": request.user.pk}
+
+
+class PaymentWebhookThrottle(SimpleRateThrottle):
+    """Razorpay's webhook is called by Razorpay's servers with no
+    session or JWT, so it can't be keyed by user — it is keyed by the
+    caller's address. It gets its own scope because the global
+    anonymous limit (100/hour) is sized for people browsing: a busy
+    day's real events (each payment fires several — authorized,
+    captured, order.paid) would be refused, and a refused delivery only
+    shows up later, when Razorpay retries. The dedicated rate is far
+    above anything Razorpay sends, and low enough to bound a flood of
+    forged deliveries, each of which writes audit rows."""
+
+    scope = "payment_webhook"
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
+
+
+def _sees_financial_detail(user) -> bool:
+    """Customers (their own bookings — Booking.objects.for_user already
+    scopes that) and admins see amounts, payment ids and failure
+    reasons. A developer assigned to the project sees only the paid /
+    unpaid status they need to run it — "developers may only see the
+    payment status information necessary for project operations". An
+    allow-list rather than "not a developer", so a role added later
+    starts out seeing less, not more."""
+    return user.role in (Role.CUSTOMER, Role.ADMIN)
 
 
 def _get_booking_for_customer(request, pk):
@@ -136,7 +175,8 @@ class PaymentStatusView(APIView):
         payment = Payment.objects.filter(booking=booking, phase=self.phase).first()
         if payment is None:
             return Response(None, status=status.HTTP_200_OK)
-        return Response(PaymentSerializer(payment).data)
+        serializer_class = PaymentSerializer if _sees_financial_detail(request.user) else DeveloperPaymentStatusSerializer
+        return Response(serializer_class(payment).data)
 
 
 class AdvancePaymentStatusView(PaymentStatusView):
@@ -166,8 +206,14 @@ class ProjectPaymentSummaryView(APIView):
 
     def get(self, request, pk):
         booking = generics.get_object_or_404(Booking.objects.for_user(request.user), pk=pk)
-        summary = PaymentCalculationService.get_project_summary(booking)
-        return Response(ProjectPaymentSummarySerializer(summary).data)
+        # `viewer` makes the can-pay answers account for who is asking:
+        # an admin looking at someone's project is told "not payable"
+        # (with why) instead of being offered a Pay button that would 403.
+        summary = PaymentCalculationService.get_project_summary(booking, viewer=request.user)
+        serializer_class = (
+            ProjectPaymentSummarySerializer if _sees_financial_detail(request.user) else DeveloperPaymentSummarySerializer
+        )
+        return Response(serializer_class(summary).data)
 
 
 class PaymentHistoryView(generics.ListAPIView):
@@ -209,11 +255,19 @@ class RazorpayWebhookView(APIView):
 
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PaymentWebhookThrottle]
 
     def post(self, request):
         signature = request.headers.get("X-Razorpay-Signature", "")
         event_id = request.headers.get("X-Razorpay-Event-Id", "")
-        raw_body = request.body.decode("utf-8")
+        try:
+            raw_body = request.body.decode("utf-8")
+        except UnicodeDecodeError:
+            # Razorpay sends UTF-8 JSON, always. Anything else is not
+            # from Razorpay (and could never carry a valid signature) —
+            # a 400, not the unhandled 500 an open endpoint must not
+            # give strangers.
+            raise DRFValidationError({"detail": ["The request body must be UTF-8 text."]})
 
         try:
             WebhookService.process_webhook(raw_body=raw_body, signature=signature, event_id=event_id)
@@ -253,11 +307,69 @@ class AdminPaymentListView(generics.ListAPIView):
     ordering = ["-created_at"]
 
     def get_queryset(self):
-        qs = Payment.objects.select_related("booking", "customer").prefetch_related("orders__transactions")
+        qs = Payment.objects.select_related("booking", "customer").prefetch_related("orders__transactions__refunds")
         status_param = self.request.query_params.get("status")
         if status_param:
             qs = qs.filter(status__in=status_param.split(","))
         phase_param = self.request.query_params.get("phase")
         if phase_param:
             qs = qs.filter(phase=phase_param)
+        if self.request.query_params.get("needs_review", "").lower() in ("1", "true", "yes"):
+            qs = qs.filter(needs_review=True)
         return qs
+
+
+def _admin_payment_detail_queryset():
+    return Payment.objects.select_related("booking", "customer").prefetch_related(
+        "orders__transactions__refunds", "events__actor"
+    )
+
+
+class AdminPaymentDetailView(generics.RetrieveAPIView):
+    """GET /api/payments/admin/payments/<uuid>/ — one payment with its
+    orders, transactions, refunds and full audit trail. Read-only."""
+
+    permission_classes = [IsAuthenticated, IsAdminRole]
+    serializer_class = AdminPaymentDetailSerializer
+    queryset = _admin_payment_detail_queryset()
+
+
+class AdminPaymentReconcileView(APIView):
+    """POST /api/payments/admin/payments/<uuid>/reconcile/ — "check this
+    payment against Razorpay". A controlled administrative action, not
+    an edit: ReconciliationService only ever *records* what it finds (an
+    audit event, and the manual-review marker on a mismatch), it never
+    rewrites a status or an amount. Calls Razorpay's API, so it shares
+    the payment-action throttle."""
+
+    permission_classes = [IsAuthenticated, IsAdminRole]
+    throttle_classes = [PaymentActionThrottle]
+
+    def post(self, request, pk):
+        payment = generics.get_object_or_404(Payment, pk=pk)
+        try:
+            result = ReconciliationService.reconcile(payment, actor=request.user)
+        except DjangoValidationError as exc:
+            raise _django_validation_to_drf(exc)
+        payment = generics.get_object_or_404(_admin_payment_detail_queryset(), pk=pk)
+        return Response({"result": result, "payment": AdminPaymentDetailSerializer(payment).data})
+
+
+class AdminPaymentResolveReviewView(APIView):
+    """POST /api/payments/admin/payments/<uuid>/resolve-review/ — an
+    admin signing off a payment that was marked for manual review. The
+    written note is required and goes into the audit trail with the
+    admin's identity; nothing financial changes."""
+
+    permission_classes = [IsAuthenticated, IsAdminRole]
+
+    def post(self, request, pk):
+        payment = generics.get_object_or_404(Payment, pk=pk)
+        serializer = ReviewResolveSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            ReconciliationService.resolve_review(payment, admin=request.user, note=serializer.validated_data["note"])
+        except DjangoValidationError as exc:
+            raise _django_validation_to_drf(exc)
+        payment = generics.get_object_or_404(_admin_payment_detail_queryset(), pk=pk)
+        return Response(AdminPaymentDetailSerializer(payment).data)

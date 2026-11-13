@@ -1,7 +1,10 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.files.storage import default_storage
+from django.http import FileResponse, Http404
 import django_filters
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, generics, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
@@ -28,6 +31,7 @@ from .serializers import (
     BookingNoteCreateSerializer,
     BookingNoteSerializer,
     BookingTimelineSerializer,
+    BookingUpdateSerializer,
     CustomerRequirementInputSerializer,
     CustomerRequirementSerializer,
     DeliverySubmitSerializer,
@@ -128,6 +132,22 @@ class BookingDetailView(generics.RetrieveUpdateAPIView):
 
     permission_classes = [IsAuthenticated, IsBookingParticipant, IsBookingOwner]
     serializer_class = BookingDetailSerializer
+    # PATCH only: a PUT would mean "replace the whole booking", which
+    # no client does and which this endpoint must not offer.
+    http_method_names = ["get", "patch", "head", "options"]
+
+    def update(self, request, *args, **kwargs):
+        booking = self.get_object()
+        serializer = BookingUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        try:
+            BookingService.update_booking(booking, actor=request.user, changes=serializer.validated_data)
+        except DjangoValidationError as exc:
+            raise _django_validation_to_drf(exc)
+        # Re-read through get_queryset() so the response carries the
+        # same prefetched, fully-populated detail shape as a GET.
+        booking = self.get_queryset().get(pk=booking.pk)
+        return Response(self.get_serializer(booking).data)
 
     def get_queryset(self):
         return Booking.objects.for_user(self.request.user).select_related(
@@ -216,8 +236,65 @@ class AttachmentDeleteView(APIView):
         attachment = generics.get_object_or_404(
             ProjectAttachment.objects, pk=attachment_id, booking=booking
         )
-        AttachmentService.delete(attachment, actor=request.user)
+        # Being on the booking lets you see and download every file on
+        # it — not remove the other party's. Without this, a customer
+        # could delete a developer's file (or the reverse) just because
+        # they share the project.
+        if request.user.role != Role.ADMIN and attachment.uploaded_by_id != request.user.id:
+            raise PermissionDenied("You can only remove files you uploaded.")
+        try:
+            AttachmentService.delete(attachment, actor=request.user)
+        except DjangoValidationError as exc:
+            raise _django_validation_to_drf(exc)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AttachmentDownloadView(APIView):
+    """GET /api/bookings/<uuid>/attachments/<uuid>/download/ — the only
+    way to fetch an attachment's contents.
+
+    Authenticated and checked against the booking exactly like every
+    other booking endpoint, so a file is reachable only by the people
+    the project is visible to. Nothing serves MEDIA_ROOT, and the
+    storage URLs are never put in an API response or stored, so there
+    is no unauthenticated path to a private file.
+
+    Local files are streamed from here. For a cloud provider the
+    response is JSON `{"url": ...}` holding a fresh, expiring
+    presigned URL rather than a redirect: the SPA calls this endpoint
+    with a Bearer token via fetch(), and a cross-origin redirect to the
+    bucket would be blocked by CORS — handing back the URL lets the
+    client navigate to it directly."""
+
+    permission_classes = [IsAuthenticated, IsBookingParticipant]
+
+    def get(self, request, pk, attachment_id):
+        booking = generics.get_object_or_404(Booking.objects.for_user(request.user), pk=pk)
+        self.check_object_permissions(request, booking)
+        attachment = generics.get_object_or_404(ProjectAttachment.objects, pk=attachment_id, booking=booking)
+
+        url = AttachmentService.resolve_download(attachment)
+        if url is not None:
+            return Response({"url": url})
+
+        try:
+            handle = default_storage.open(attachment.storage_key, "rb")
+        except (FileNotFoundError, OSError):
+            raise Http404("This file is no longer available.")
+
+        response = FileResponse(
+            handle,
+            as_attachment=True,
+            filename=attachment.original_filename,
+            content_type=attachment.content_type or "application/octet-stream",
+        )
+        # as_attachment makes the browser save the file rather than
+        # render it (an uploaded SVG rendered inline could run script);
+        # nosniff stops it second-guessing the declared type; the
+        # response is private to this authenticated user.
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = "private, no-store"
+        return response
 
 
 # =====================================================================
@@ -618,7 +695,9 @@ class BookingNoteListCreateView(APIView):
     (BookingDetailSerializer.get_notes already does this same split —
     this endpoint exists for paging a long note history without
     re-fetching the whole booking). POST: any participant may add a
-    customer-facing note; only staff may mark one internal."""
+    customer-facing note; only staff may mark one internal, and anyone
+    else who asks for that is refused rather than quietly handed a
+    public note."""
 
     permission_classes = [IsAuthenticated, IsBookingParticipant]
 
@@ -637,11 +716,16 @@ class BookingNoteListCreateView(APIView):
         serializer = BookingNoteCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        is_internal = data.get("is_internal", False)
+        # `internal` is a privacy flag: whoever sets it expects the
+        # customer never to see the note. Downgrading a non-staff
+        # request to an ordinary note (as this used to) would publish
+        # exactly the text the sender asked to keep private — so refuse
+        # it outright instead.
+        if is_internal and not request.user.is_staff:
+            raise PermissionDenied("Only admins can mark a note as internal.")
         note = BookingService.add_note(
-            booking,
-            author=request.user,
-            content=data["content"],
-            is_internal=data.get("is_internal", False) and request.user.is_staff,
+            booking, author=request.user, content=data["content"], is_internal=is_internal
         )
         return Response(BookingNoteSerializer(note).data, status=status.HTTP_201_CREATED)
 

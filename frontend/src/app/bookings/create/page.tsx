@@ -19,7 +19,9 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { catalogApi } from "@/lib/catalog-api";
 import { bookingsApi } from "@/lib/bookings-api";
+import { bookingNameSchema } from "@/lib/booking-validation";
 import { generateIdempotencyKey } from "@/lib/idempotency";
+import { formatMoney } from "@/lib/utils";
 import { ApiError } from "@/types/auth";
 import type { PackageListItem, ServiceCategory, WebsiteCategory, WebsiteFeature, WebsiteType } from "@/types/catalog";
 import type { BusinessType } from "@/types/bookings";
@@ -33,20 +35,12 @@ const BUSINESS_TYPES: { value: BusinessType; label: string }[] = [
   { value: "OTHER", label: "Other" },
 ];
 
-// Mirrors bookings/validators.py exactly (name pattern, description
-// length isn't validated server-side by length but a minimum here
-// keeps low-effort submissions from reaching a developer unusable).
-const nameSchema = z
-  .string()
-  .min(2, "Must be at least 2 characters")
-  .regex(/^[\w][\w\s&.,'-]{1,148}[\w.,)]$/u, "Only letters, numbers, spaces and & . , ' - are allowed");
-
 const bookingSchema = z.object({
   package: z.string().min(1, "Please select a package"),
   website_category: z.string().min(1, "Please select a category"),
   website_type: z.string().optional(),
-  website_name: nameSchema,
-  business_name: nameSchema,
+  website_name: bookingNameSchema,
+  business_name: bookingNameSchema,
   business_type: z.enum(["INDIVIDUAL", "STARTUP", "SMALL_BUSINESS", "ENTERPRISE", "NON_PROFIT", "OTHER"], {
     message: "Please select a business type",
   }),
@@ -165,7 +159,7 @@ function CreateBookingFormContent() {
                       .filter((p) => p.service_category.id === category.id)
                       .map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} — ${p.starting_price}
+                          {p.name} — {formatMoney(p.starting_price, p.currency)}
                         </option>
                       ))}
                   </optgroup>

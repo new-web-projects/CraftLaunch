@@ -34,7 +34,8 @@ export interface ProjectAttachment {
   content_type: string;
   file_category: "IMAGE" | "PDF" | "ZIP" | "DOCX" | "SPREADSHEET" | "TEXT";
   file_size: number;
-  uploaded_by: BookingActor;
+  /** null when the uploading account has since been deleted. */
+  uploaded_by: BookingActor | null;
   created_at: string;
 }
 

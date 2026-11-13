@@ -29,8 +29,8 @@ export default function AdminDashboardPage() {
 
       {flags?.maintenance_mode && (
         <div className="rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
-          Maintenance mode is currently <strong>ON</strong> — the public site is showing a
-          maintenance page to visitors.
+          Maintenance mode is currently <strong>ON</strong> in Feature Flags. The public site does
+          not show a maintenance page yet, so visitors can still use it normally.
         </div>
       )}
 
@@ -58,10 +58,9 @@ export default function AdminDashboardPage() {
           <CardTitle className="text-base">About this dashboard</CardTitle>
         </CardHeader>
         <CardContent className="text-sm text-muted-foreground">
-          Every module in the sidebar with a <strong>Soon</strong> badge has a working, admin-only
-          protected route today — the management tools inside those specific modules are planned
-          for a later part. Website, Brand, General, SEO, Storage, Payment, Email, and Feature
-          Flags settings are fully live.
+          Modules in the sidebar with a <strong>Soon</strong> badge have an admin-only page but no
+          management tools yet. Website, Brand, General, SEO, Storage, Payment, Email and Feature
+          Flags settings, and the Payments list, are live.
         </CardContent>
       </Card>
     </div>
