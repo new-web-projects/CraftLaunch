@@ -2,9 +2,9 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { customerPayment, projectSummary } from "@/test/payment-fixtures";
 import { ApiError } from "@/types/auth";
 import type { BookingDetail } from "@/types/bookings";
-import type { Payment, ProjectPaymentSummary } from "@/types/payments";
 
 // --- module mocks -------------------------------------------------------
 
@@ -55,43 +55,7 @@ function booking(statusCode: string): BookingDetail {
   return { id: "booking-1", website_name: "Acme Site", status: { code: statusCode } } as unknown as BookingDetail;
 }
 
-function summary(overrides: Partial<ProjectPaymentSummary> = {}): ProjectPaymentSummary {
-  return {
-    booking_id: "booking-1",
-    has_snapshot: true,
-    total_amount: "1000.00",
-    currency: "INR",
-    advance_amount: "500.00",
-    final_amount: "500.00",
-    advance_percent: 50,
-    final_percent: 50,
-    amount_paid: "0.00",
-    amount_due: "1000.00",
-    percent_paid: 0,
-    current_phase: "ADVANCE_PAYMENT",
-    current_phase_display: "Advance Payment",
-    advance_payment_id: null,
-    advance_payment_status: null,
-    final_payment_id: null,
-    final_payment_status: null,
-    is_advance_captured: false,
-    is_final_captured: false,
-    gateway_enabled: true,
-    advance_can_pay: true,
-    advance_blocked_reason: null,
-    final_can_pay: false,
-    final_blocked_reason: "The advance payment must be completed before the final payment.",
-    ...overrides,
-  };
-}
-
-function capturedAdvance(): Payment {
-  return {
-    id: "pay-1", phase: "ADVANCE_PAYMENT", phase_display: "Advance Payment", amount: "500.00", currency: "INR",
-    status: "CAPTURED", status_display: "Captured", is_paid: true, created_at: "", updated_at: "",
-    captured_at: "2026-01-02T00:00:00Z", failure_reason: "",
-  };
-}
+const summary = projectSummary;
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -179,6 +143,13 @@ describe("booking payment page", () => {
           current_phase: "FINAL_PAYMENT",
           current_phase_display: "Final Payment",
           is_advance_captured: true,
+          advance_state: "PAID",
+          advance_state_display: "Paid",
+          final_state: "DUE",
+          final_state_display: "Due",
+          project_payment_status: "ADVANCE_PAID",
+          project_payment_status_display: "Advance paid",
+          work_eligible: true,
           advance_can_pay: false,
           advance_blocked_reason: "The Advance Payment has already been completed.",
           final_can_pay: true,
@@ -189,7 +160,7 @@ describe("booking payment page", () => {
       id: "o1", payment_id: "pay-1", phase: "ADVANCE_PAYMENT", razorpay_order_id: "order_1", amount: "500.00",
       amount_paise: 50000, currency: "INR", status: "CREATED", razorpay_key_id: "rzp_test_k", created_at: "",
     });
-    payments.verifyAdvancePayment.mockResolvedValue(capturedAdvance());
+    payments.verifyAdvancePayment.mockResolvedValue(customerPayment("CAPTURED"));
 
     render(<BookingPaymentPage />);
     await userEvent.click(await screen.findByRole("button", { name: "Pay Now" }));
@@ -241,6 +212,13 @@ describe("booking payment page — progress and the split", () => {
         current_phase_display: "Fully paid",
         is_advance_captured: true,
         is_final_captured: true,
+        is_fully_paid: true,
+        advance_state: "PAID",
+        advance_state_display: "Paid",
+        final_state: "PAID",
+        final_state_display: "Paid",
+        project_payment_status: "FULLY_PAID",
+        project_payment_status_display: "Fully paid",
         advance_can_pay: false,
         final_can_pay: false,
       })

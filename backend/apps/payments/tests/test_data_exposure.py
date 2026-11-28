@@ -46,13 +46,23 @@ GET_CLIENT = "apps.payments.services.RazorpayClientFactory.get_client"
 DEVELOPER_STATUS_KEYS = {"phase", "phase_display", "status", "status_display", "is_paid", "captured_at"}
 DEVELOPER_SUMMARY_KEYS = {
     "booking_id", "advance_payment_status", "final_payment_status", "is_advance_captured", "is_final_captured",
+    # Part 7: where the project's money stands, and whether work may begin.
+    # Still nothing about amounts, payment ids, failures or a review.
+    "project_payment_status", "project_payment_status_display", "work_eligible",
 }
-CUSTOMER_STATUS_KEYS = DEVELOPER_STATUS_KEYS | {"id", "amount", "currency", "created_at", "updated_at", "failure_reason"}
+# Part 7 added the state a payment is shown in (the backend's decision).
+CUSTOMER_STATUS_KEYS = DEVELOPER_STATUS_KEYS | {
+    "id", "amount", "currency", "created_at", "updated_at", "failure_reason", "display_state", "display_state_display",
+}
 CUSTOMER_SUMMARY_KEYS = DEVELOPER_SUMMARY_KEYS | {
     "has_snapshot", "total_amount", "currency", "advance_amount", "final_amount", "advance_percent", "final_percent",
     "amount_paid", "amount_due",
     "percent_paid", "current_phase", "current_phase_display", "advance_payment_id", "final_payment_id",
     "gateway_enabled", "advance_can_pay", "advance_blocked_reason", "final_can_pay", "final_blocked_reason",
+    # Part 7: overpayment / refund figures, per-phase display states, the
+    # fully-paid flag, whether a review is open, and the completion hint.
+    "overpaid_amount", "amount_refunded", "is_fully_paid", "advance_state", "advance_state_display",
+    "final_state", "final_state_display", "needs_review", "completes_on_delivery",
 }
 
 

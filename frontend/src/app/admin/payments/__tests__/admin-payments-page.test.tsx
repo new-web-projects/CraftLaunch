@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { adminPayment, adminPaymentDetail } from "@/test/payment-fixtures";
+import { adminPayment, adminPaymentDetail, reconciliationOverview } from "@/test/payment-fixtures";
 import { ApiError } from "@/types/auth";
 
 // --- module mocks -------------------------------------------------------
@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   adminGetPayment: vi.fn(),
   adminReconcilePayment: vi.fn(),
   adminResolveReview: vi.fn(),
+  adminReconciliationOverview: vi.fn(),
 }));
 
 vi.mock("next/link", () => ({
@@ -42,6 +43,7 @@ function listOf(...payments: ReturnType<typeof adminPayment>[]) {
 beforeEach(() => {
   vi.resetAllMocks();
   api.adminListPayments.mockResolvedValue(listOf(CLEAN, FLAGGED));
+  api.adminReconciliationOverview.mockResolvedValue(reconciliationOverview());
 });
 
 // --- tests --------------------------------------------------------------
@@ -52,7 +54,7 @@ describe("admin payments page — the list", () => {
 
     expect(await screen.findByText("Clean Co")).toBeInTheDocument();
     expect(screen.getByText("Flagged Ltd")).toBeInTheDocument();
-    expect(screen.getAllByText("Needs review")).toHaveLength(2); // the filter chip, and the one flagged row's badge
+    expect(screen.getAllByText("Needs review")).toHaveLength(1); // the one flagged row's badge
     const flaggedRow = screen.getByText("Flagged Ltd").closest("div[class*='space-y-4']") as HTMLElement;
     expect(within(flaggedRow).getByText("Needs review")).toBeInTheDocument();
     const cleanRow = screen.getByText("Clean Co").closest("div[class*='space-y-4']") as HTMLElement;
@@ -65,25 +67,25 @@ describe("admin payments page — the list", () => {
     expect(api.adminListPayments).toHaveBeenCalledWith(undefined);
   });
 
-  it("filters by status through the API", async () => {
+  it("filters by outcome through the API", async () => {
     render(<AdminPaymentsPage />);
     await screen.findByText("Clean Co");
 
-    await userEvent.click(screen.getByRole("button", { name: "Captured" }));
+    await userEvent.click(screen.getByRole("button", { name: "Successful" }));
 
-    await waitFor(() => expect(api.adminListPayments).toHaveBeenLastCalledWith({ status: "CAPTURED" }));
-    expect(screen.getByRole("button", { name: "Captured" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(api.adminListPayments).toHaveBeenLastCalledWith({ outcome: "successful" }));
+    expect(screen.getByRole("button", { name: "Successful" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "false");
   });
 
-  it("has a Needs review filter that asks the API for flagged payments only", async () => {
+  it("has a Reconciliation required filter that asks the API for the payments waiting for review", async () => {
     api.adminListPayments.mockResolvedValueOnce(listOf(CLEAN, FLAGGED)).mockResolvedValueOnce(listOf(FLAGGED));
     render(<AdminPaymentsPage />);
     await screen.findByText("Clean Co");
 
-    await userEvent.click(screen.getByRole("button", { name: "Needs review" }));
+    await userEvent.click(screen.getByRole("button", { name: "Reconciliation required" }));
 
-    await waitFor(() => expect(api.adminListPayments).toHaveBeenLastCalledWith({ needsReview: true }));
+    await waitFor(() => expect(api.adminListPayments).toHaveBeenLastCalledWith({ outcome: "reconciliation_required" }));
     await waitFor(() => expect(screen.queryByText("Clean Co")).not.toBeInTheDocument());
     expect(screen.getByText("Flagged Ltd")).toBeInTheDocument();
   });
@@ -93,7 +95,7 @@ describe("admin payments page — the list", () => {
     render(<AdminPaymentsPage />);
     await screen.findByText("Clean Co");
 
-    await userEvent.click(screen.getByRole("button", { name: "Needs review" }));
+    await userEvent.click(screen.getByRole("button", { name: "Reconciliation required" }));
 
     expect(await screen.findByText("No payment is waiting for review.")).toBeInTheDocument();
   });
@@ -180,23 +182,23 @@ describe("admin payments page — paging", () => {
   it("keeps the filter while paging and goes back to the first page when the filter changes", async () => {
     api.adminListPayments
       .mockResolvedValueOnce(firstOfTwo()) // All
-      .mockResolvedValueOnce(firstOfTwo()) // Needs review, page 1
-      .mockResolvedValueOnce(secondOfTwo()) // Needs review, page 2
-      .mockResolvedValueOnce(firstOfTwo()); // Captured, page 1 again
+      .mockResolvedValueOnce(firstOfTwo()) // Reconciliation required, page 1
+      .mockResolvedValueOnce(secondOfTwo()) // Reconciliation required, page 2
+      .mockResolvedValueOnce(firstOfTwo()); // Successful, page 1 again
     render(<AdminPaymentsPage />);
     await screen.findByText("Clean Co");
 
-    await userEvent.click(screen.getByRole("button", { name: "Needs review" }));
+    await userEvent.click(screen.getByRole("button", { name: "Reconciliation required" }));
     await screen.findByText("Clean Co");
-    expect(api.adminListPayments).toHaveBeenLastCalledWith({ needsReview: true });
+    expect(api.adminListPayments).toHaveBeenLastCalledWith({ outcome: "reconciliation_required" });
 
     await userEvent.click(within(pager()).getByRole("button", { name: "Next" }));
     await screen.findByText("Flagged Ltd");
-    expect(api.adminListPayments).toHaveBeenLastCalledWith({ needsReview: true, page: 2 });
+    expect(api.adminListPayments).toHaveBeenLastCalledWith({ outcome: "reconciliation_required", page: 2 });
 
-    await userEvent.click(screen.getByRole("button", { name: "Captured" }));
+    await userEvent.click(screen.getByRole("button", { name: "Successful" }));
     await screen.findByText("Clean Co");
-    expect(api.adminListPayments).toHaveBeenLastCalledWith({ status: "CAPTURED" });
+    expect(api.adminListPayments).toHaveBeenLastCalledWith({ outcome: "successful" });
   });
 
   it("doesn't bring an opened payment back when the admin returns to its page", async () => {
@@ -300,7 +302,7 @@ describe("admin payments page — opening a payment", () => {
     await userEvent.click(screen.getByRole("button", { name: /show details for Clean Co/i }));
     await screen.findByRole("region", { name: "Audit trail" });
 
-    await userEvent.click(screen.getByRole("button", { name: "Captured" }));
+    await userEvent.click(screen.getByRole("button", { name: "Successful" }));
 
     // Judged on the reloaded list, not on the blank moment before it: the
     // list is emptied while it loads, which hides every row (open or not)
@@ -329,12 +331,12 @@ describe("admin payments page — acting on a payment", () => {
     await screen.findByText("Clean Co");
     await userEvent.click(screen.getByRole("button", { name: /show details for Clean Co/i }));
     await screen.findByRole("region", { name: "Audit trail" });
-    expect(screen.getAllByText("Needs review")).toHaveLength(2); // chip + Flagged Ltd's badge
+    expect(screen.getAllByText("Needs review")).toHaveLength(1); // Flagged Ltd's badge
 
     await userEvent.click(screen.getByRole("button", { name: "Check with Razorpay" }));
 
     await screen.findByText("Marked for review");
-    expect(screen.getAllByText("Needs review")).toHaveLength(3); // chip + both rows now
+    expect(screen.getAllByText("Needs review")).toHaveLength(2); // both rows now
   });
 
   it("clears a row's review badge once the review is signed off, without collapsing the row", async () => {
@@ -354,7 +356,7 @@ describe("admin payments page — acting on a payment", () => {
 
     expect(await screen.findByText("Review recorded.")).toBeInTheDocument();
     expect(api.adminResolveReview).toHaveBeenCalledWith("payment-flagged", "Confirmed with the customer.");
-    expect(screen.getAllByText("Needs review")).toHaveLength(1); // only the filter chip is left
+    expect(screen.queryByText("Needs review")).not.toBeInTheDocument(); // no row is waiting any more
     expect(screen.getByRole("region", { name: "Audit trail" })).toBeInTheDocument(); // still open
   });
 });

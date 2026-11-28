@@ -470,15 +470,17 @@ class ProjectLifecycleService:
         # on. Defaults to False, so Parts 1–5's own tests (which never
         # touch a payment) are completely unaffected; a platform that
         # hasn't opted into payments yet keeps Part 5's original
-        # behavior exactly. Local import to avoid apps.bookings
+        # behavior exactly. Part 7: the question "may work begin?" has
+        # one answer, PaymentCalculationService.is_work_eligible — the
+        # same one the payment summary reports — and it already knows
+        # about the feature flag. Local import to avoid apps.bookings
         # depending on apps.payments at module-load time — see
         # apps/payments/services.py's module docstring for the
         # one-directional dependency this preserves.
-        if get_feature_flags().payments_enabled:
-            from apps.payments.services import PaymentCalculationService
+        from apps.payments.services import PaymentCalculationService
 
-            if not PaymentCalculationService.is_advance_captured(booking):
-                raise ValidationError("The advance payment must be completed before work can begin.")
+        if not PaymentCalculationService.is_work_eligible(booking):
+            raise ValidationError("The advance payment must be completed before work can begin.")
 
         booking = BookingService.transition_status(booking, "in_progress", actor=developer)
         BookingTimeline.objects.create(
@@ -505,9 +507,18 @@ class ProjectLifecycleService:
     @staticmethod
     @transaction.atomic
     def mark_ready_for_delivery(booking: Booking, *, developer, note: str = "") -> Booking:
-        return BookingService.transition_status(
+        booking = BookingService.transition_status(
             booking, "ready_for_delivery", actor=developer, note=note or "Marked ready for delivery."
         )
+        # Part 7: this is where the final payment becomes due. Recorded
+        # once in the payment ledger — a no-op unless payments are on
+        # (and it never raises: it is a note about the payment, not a
+        # step of the delivery).
+        if get_feature_flags().payments_enabled:
+            from apps.payments.services import PaymentFinalizationService
+
+            PaymentFinalizationService.mark_final_payment_eligible(booking)
+        return booking
 
 
 class MilestoneService:
@@ -603,6 +614,21 @@ class DeliveryService:
             event_type=NotificationEvent.EventType.DELIVERY_SUBMITTED,
             message=f'Your project "{booking.website_name}" has been delivered.',
         )
+
+        # Part 7: delivery is one of the three conditions for completion
+        # (final payment verified, nothing left to pay, delivery on
+        # record), and it can be the last one to arrive — a customer who
+        # paid the final amount while the work was being finished. If it
+        # is, the project completes now, through the same state machine,
+        # exactly once. Never raises: delivering must not fail because of
+        # a payment-side problem; the reconcile_payments sweep and the
+        # customer's own status refresh finish it later.
+        if get_feature_flags().payments_enabled:
+            from apps.payments.services import PaymentFinalizationService, ProjectCompletionService
+
+            PaymentFinalizationService.mark_final_payment_eligible(booking)
+            if ProjectCompletionService.complete_if_ready(booking.id):
+                delivery.refresh_from_db()
         return delivery
 
     @staticmethod

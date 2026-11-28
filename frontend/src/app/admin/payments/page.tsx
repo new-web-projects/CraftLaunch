@@ -5,7 +5,9 @@ import Link from "next/link";
 import { ChevronDown, ChevronUp, ExternalLink, Receipt } from "lucide-react";
 
 import { AdminPaymentDetailPanel } from "@/components/payments/admin-payment-detail";
+import { PaymentStateBadge } from "@/components/payments/payment-state-badge";
 import { PaymentStatusBadge } from "@/components/payments/payment-status-badge";
+import { ReconciliationOverviewPanel } from "@/components/payments/reconciliation-overview-panel";
 import { EmptyState, ErrorState, LoadingState } from "@/components/shared/states";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,26 +15,87 @@ import { Card, CardContent } from "@/components/ui/card";
 import { paymentsApi, type AdminPaymentFilters, type PaginatedResponse } from "@/lib/payments-api";
 import { formatMoney } from "@/lib/utils";
 import { ApiError } from "@/types/auth";
-import type { AdminPayment, PaymentStatus } from "@/types/payments";
+import type { AdminOutcome, AdminPayment, PaymentPhase } from "@/types/payments";
 
-type Filter = PaymentStatus | "" | "needs_review";
+type PhaseFilter = PaymentPhase | "";
+/** "refunded" is a status of its own, not one of the backend's outcomes
+ * (a refund is something that happens to money already received). */
+type OutcomeFilter = AdminOutcome | "refunded" | "";
 
-const FILTERS: { label: string; value: Filter }[] = [
-  { label: "All", value: "" },
-  { label: "Needs review", value: "needs_review" },
-  { label: "Captured", value: "CAPTURED" },
-  { label: "Failed", value: "FAILED" },
-  { label: "Pending", value: "PENDING" },
-  { label: "Verification Failed", value: "VERIFICATION_FAILED" },
-  { label: "Refunded", value: "REFUNDED" },
+const PHASE_FILTERS: { label: string; value: PhaseFilter }[] = [
+  { label: "All phases", value: "" },
+  { label: "Advance", value: "ADVANCE_PAYMENT" },
+  { label: "Final", value: "FINAL_PAYMENT" },
 ];
 
-function toApiFilters(filter: Filter, page: number): AdminPaymentFilters | undefined {
+const OUTCOME_FILTERS: { label: string; value: OutcomeFilter }[] = [
+  { label: "All", value: "" },
+  { label: "Successful", value: "successful" },
+  { label: "Failed", value: "failed" },
+  { label: "Pending", value: "pending" },
+  { label: "Verification failed", value: "verification_failed" },
+  { label: "Reconciliation required", value: "reconciliation_required" },
+  { label: "Refunded", value: "refunded" },
+];
+
+/** The two filter groups combine: "Final" + "Failed" is the failed final
+ * payments. Each is evaluated by the backend; the page filters nothing
+ * itself. */
+function toApiFilters(phase: PhaseFilter, outcome: OutcomeFilter, page: number): AdminPaymentFilters | undefined {
   const filters: AdminPaymentFilters = {};
-  if (filter === "needs_review") filters.needsReview = true;
-  else if (filter !== "") filters.status = filter;
+  if (phase) filters.phase = phase;
+  if (outcome === "refunded") filters.status = "REFUNDED";
+  else if (outcome) filters.outcome = outcome;
   if (page > 1) filters.page = page;
   return Object.keys(filters).length ? filters : undefined;
+}
+
+function FilterChips<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: { label: string; value: T }[];
+  value: T;
+  onChange: (next: T) => void;
+}) {
+  return (
+    <div role="group" aria-label={label} className="flex flex-wrap items-center gap-2">
+      <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</span>
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          onClick={() => onChange(option.value)}
+          aria-pressed={value === option.value}
+          className={`rounded-full px-3 py-1 text-sm transition-colors ${
+            value === option.value
+              ? "bg-primary text-primary-foreground"
+              : "bg-secondary text-secondary-foreground hover:bg-secondary/80"
+          }`}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function formatDateTime(iso: string | null): string {
+  return iso ? new Date(iso).toLocaleString() : "—";
+}
+
+function Identifier({ label, value }: { label: string; value: string | null }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</dt>
+      <dd className="truncate font-mono text-xs text-foreground" title={value ?? undefined}>
+        {value ?? "—"}
+      </dd>
+    </div>
+  );
 }
 
 export default function AdminPaymentsPage() {
@@ -41,16 +104,20 @@ export default function AdminPaymentsPage() {
   // `count` is the total across all of them.
   const [list, setList] = useState<PaginatedResponse<AdminPayment> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<Filter>("");
+  const [phase, setPhase] = useState<PhaseFilter>("");
+  const [outcome, setOutcome] = useState<OutcomeFilter>("");
   const [page, setPage] = useState(1);
   const [reloadKey, setReloadKey] = useState(0);
+  // Bumped when an action in an opened row may have changed what the
+  // reconciliation panel counts.
+  const [overviewKey, setOverviewKey] = useState(0);
   const [openId, setOpenId] = useState<string | null>(null);
   const payments = list?.results ?? null;
 
   useEffect(() => {
     let cancelled = false;
     paymentsApi
-      .adminListPayments(toApiFilters(filter, page))
+      .adminListPayments(toApiFilters(phase, outcome, page))
       .then((res) => {
         if (!cancelled) setList(res);
       })
@@ -67,15 +134,25 @@ export default function AdminPaymentsPage() {
     return () => {
       cancelled = true;
     };
-  }, [filter, page, reloadKey]);
+  }, [phase, outcome, page, reloadKey]);
 
-  const changeFilter = (next: Filter) => {
-    if (next === filter) return;
+  const startOver = () => {
     setList(null);
     setError(null);
     setOpenId(null);
     setPage(1);
-    setFilter(next);
+  };
+
+  const changePhase = (next: PhaseFilter) => {
+    if (next === phase) return;
+    startOver();
+    setPhase(next);
+  };
+
+  const changeOutcome = (next: OutcomeFilter) => {
+    if (next === outcome) return;
+    startOver();
+    setOutcome(next);
   };
 
   const goToPage = (next: number) => {
@@ -102,6 +179,7 @@ export default function AdminPaymentsPage() {
           results: current.results.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)),
         }
     );
+    setOverviewKey((key) => key + 1);
   };
 
   return (
@@ -115,22 +193,11 @@ export default function AdminPaymentsPage() {
         </p>
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        {FILTERS.map((option) => (
-          <button
-            key={option.value}
-            type="button"
-            onClick={() => changeFilter(option.value)}
-            aria-pressed={filter === option.value}
-            className={`rounded-full px-3 py-1 text-sm transition-colors ${
-              filter === option.value
-                ? "bg-primary text-primary-foreground"
-                : "bg-secondary text-secondary-foreground hover:bg-secondary/80"
-            }`}
-          >
-            {option.label}
-          </button>
-        ))}
+      <ReconciliationOverviewPanel reloadKey={overviewKey} onShow={changeOutcome} />
+
+      <div className="space-y-3">
+        <FilterChips label="Phase" options={PHASE_FILTERS} value={phase} onChange={changePhase} />
+        <FilterChips label="Outcome" options={OUTCOME_FILTERS} value={outcome} onChange={changeOutcome} />
       </div>
 
       {error && <ErrorState message={error} onRetry={retry} />}
@@ -140,7 +207,9 @@ export default function AdminPaymentsPage() {
           icon={Receipt}
           title="No payments found"
           description={
-            filter === "needs_review" ? "No payment is waiting for review." : "No payments match this filter."
+            outcome === "reconciliation_required"
+              ? "No payment is waiting for review."
+              : "No payments match this filter."
           }
         />
       )}
@@ -154,20 +223,20 @@ export default function AdminPaymentsPage() {
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <p className="font-medium text-foreground">{payment.website_name}</p>
+                        <p className="min-w-0 break-words font-medium text-foreground">{payment.website_name}</p>
                         <Badge variant="outline" className="text-xs">
                           {payment.phase_display}
                         </Badge>
                         {payment.needs_review && <Badge variant="destructive">Needs review</Badge>}
                       </div>
-                      <p className="text-sm text-muted-foreground">
-                        {payment.customer.full_name || payment.customer.username} ·{" "}
-                        {new Date(payment.created_at).toLocaleDateString()}
+                      <p className="min-w-0 break-words text-sm text-muted-foreground">
+                        {payment.customer.full_name || payment.customer.username}
                         {payment.failure_reason && ` · ${payment.failure_reason}`}
                       </p>
                     </div>
-                    <div className="flex items-center gap-3">
-                      <p className="font-semibold text-foreground">{formatMoney(payment.amount, payment.currency)}</p>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <p className="break-words font-semibold text-foreground">{formatMoney(payment.amount, payment.currency)}</p>
+                      <PaymentStateBadge state={payment.display_state} label={payment.display_state_display} />
                       <PaymentStatusBadge status={payment.status} label={payment.status_display} />
                       <Button
                         variant="ghost"
@@ -188,6 +257,19 @@ export default function AdminPaymentsPage() {
                       </Link>
                     </div>
                   </div>
+                  <dl className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2 lg:grid-cols-5">
+                    <Identifier label="Internal transaction" value={payment.internal_transaction_id} />
+                    <Identifier label="Razorpay order" value={payment.razorpay_order_id} />
+                    <Identifier label="Razorpay payment" value={payment.razorpay_payment_id} />
+                    <div className="min-w-0">
+                      <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">Created</dt>
+                      <dd className="text-xs text-foreground">{formatDateTime(payment.created_at)}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">Captured</dt>
+                      <dd className="text-xs text-foreground">{formatDateTime(payment.captured_at)}</dd>
+                    </div>
+                  </dl>
                   {isOpen && <AdminPaymentDetailPanel paymentId={payment.id} onChanged={handleChanged} />}
                 </CardContent>
               </Card>

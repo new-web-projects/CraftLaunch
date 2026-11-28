@@ -13,6 +13,27 @@ export type PaymentStatus =
   | "EXPIRED"
   | "VERIFICATION_FAILED";
 
+/**
+ * What a payment phase is shown as. The backend decides this from the
+ * payment's own status (apps/payments/lifecycle.py: display_state) and
+ * sends it with every payment and every project summary; the app never
+ * maps a raw status to one of these itself, so it can never invent "Paid"
+ * for money the backend has not verified.
+ */
+export type PaymentDisplayState =
+  | "NOT_DUE"
+  | "DUE"
+  | "PROCESSING"
+  | "VERIFICATION_PENDING"
+  | "PAID"
+  | "FAILED"
+  | "CANCELLED"
+  | "RECONCILIATION_REQUIRED"
+  | "REFUNDED";
+
+/** The one-line answer to "where is this project's money?". */
+export type ProjectPaymentStatus = "ADVANCE_PENDING" | "ADVANCE_PAID" | "FINAL_PENDING" | "FULLY_PAID";
+
 export interface PaymentOrderResponse {
   id: string;
   payment_id: string;
@@ -43,6 +64,9 @@ export interface Payment {
    * of comparing `status` to a list of values: the list is the
    * backend's to keep. */
   is_paid: boolean;
+  /** The state to show for this payment, and its ready-to-show name. */
+  display_state: PaymentDisplayState;
+  display_state_display: string;
   created_at: string;
   updated_at: string;
   captured_at: string | null;
@@ -84,6 +108,11 @@ export interface ProjectPaymentSummary {
   final_percent: number;
   amount_paid: string;
   amount_due: string;
+  /** Money received beyond the agreed price (normally "0.00"). The
+   * backend flags such a payment for a person to look at; the page only
+   * says so. */
+  overpaid_amount: string;
+  amount_refunded: string;
   /** Whole-number percentage of the total that has been paid, worked
    * out by the backend (the page does no arithmetic of its own). */
   percent_paid: number;
@@ -98,6 +127,25 @@ export interface ProjectPaymentSummary {
   final_payment_status: PaymentStatus | null;
   is_advance_captured: boolean;
   is_final_captured: boolean;
+  /** Nothing is left to pay: the backend's verified payments cover the
+   * agreed price. */
+  is_fully_paid: boolean;
+  /** The state each phase is shown in, with its ready-to-show name. */
+  advance_state: PaymentDisplayState;
+  advance_state_display: string;
+  final_state: PaymentDisplayState;
+  final_state_display: string;
+  project_payment_status: ProjectPaymentStatus;
+  project_payment_status_display: string;
+  /** A payment on this project is waiting for a person to look at it
+   * (the books and Razorpay disagree). It holds the project's
+   * completion; it never un-pays money that was received. */
+  needs_review: boolean;
+  /** The advance is verified, so work may begin. */
+  work_eligible: boolean;
+  /** The final payment is verified and only the delivery is missing:
+   * the project completes by itself once it has been delivered. */
+  completes_on_delivery: boolean;
   /** Whether the payment gateway can take a payment at all right now
    * (enabled and configured). */
   gateway_enabled: boolean;
@@ -115,13 +163,42 @@ export interface ProjectPaymentSummary {
 
 /** The assigned developer's slice of the summary: which phases are
  * paid, so they know whether work may start or a delivery be accepted.
- * No amounts and no gateway state. */
+ * No amounts, no payment ids, no gateway state, and nothing about a
+ * review in progress. */
 export interface DeveloperPaymentSummary {
   booking_id: string;
   advance_payment_status: PaymentStatus | null;
   final_payment_status: PaymentStatus | null;
   is_advance_captured: boolean;
   is_final_captured: boolean;
+  project_payment_status: ProjectPaymentStatus;
+  project_payment_status_display: string;
+  work_eligible: boolean;
+}
+
+/** What the summary endpoint can send: the full shape to the customer and
+ * to admins, the developer's slice to an assigned developer. */
+export type AnyPaymentSummary = ProjectPaymentSummary | DeveloperPaymentSummary;
+
+/** Tells the two summary shapes apart by what actually came back (amounts
+ * are present or they are not), not by who the page believes is signed
+ * in. */
+export function isFullPaymentSummary(summary: AnyPaymentSummary): summary is ProjectPaymentSummary {
+  return "total_amount" in summary;
+}
+
+/** What "check my payment again" returns: how the check went, and the
+ * project's payment summary as the books now stand. */
+export interface PaymentRefreshResponse {
+  result: {
+    /** "updated" — a payment's state changed; "unchanged" — Razorpay was
+     * asked and had nothing new; "nothing_to_check" — no unfinished
+     * payment; "unavailable" — Razorpay can't be reached (or the gateway
+     * is switched off) right now. */
+    status: "updated" | "unchanged" | "nothing_to_check" | "unavailable";
+    refreshed: boolean;
+  };
+  summary: ProjectPaymentSummary;
 }
 
 export interface PaymentHistoryItem {
@@ -134,9 +211,46 @@ export interface PaymentHistoryItem {
   currency: string;
   status: PaymentStatus;
   status_display: string;
+  is_paid: boolean;
+  display_state: PaymentDisplayState;
+  display_state_display: string;
   transaction_reference: string | null;
   created_at: string;
   captured_at: string | null;
+}
+
+/** One attempt at paying a payment, as the customer who made it sees it
+ * — never a signature, never a raw gateway response. */
+export interface CustomerPaymentAttempt {
+  id: string;
+  razorpay_order_id: string;
+  amount: string;
+  currency: string;
+  status: string;
+  status_display: string;
+  /** The Razorpay payment id of the captured payment on this order —
+   * what a customer would quote to support. */
+  payment_reference: string | null;
+  created_at: string;
+}
+
+export interface CustomerPaymentRefund {
+  id: string;
+  amount: string;
+  status: "INITIATED" | "PROCESSED" | "FAILED";
+  status_display: string;
+  created_at: string;
+  processed_at: string | null;
+}
+
+/** One of the customer's own payments in full. */
+export interface CustomerPaymentDetail extends Payment {
+  booking_id: string;
+  website_name: string;
+  /** The project's status as the project page words it. */
+  project_status: string;
+  attempts: CustomerPaymentAttempt[];
+  refunds: CustomerPaymentRefund[];
 }
 
 /** The shape Razorpay's Checkout success handler hands back — see
@@ -184,19 +298,29 @@ export interface AdminPayment {
   id: string;
   booking_id: string;
   website_name: string;
-  customer: { id: number; username: string; full_name: string };
+  customer: { id: number; username: string; full_name: string; role?: string };
   phase: PaymentPhase;
   phase_display: string;
   amount: string;
   currency: string;
   status: PaymentStatus;
   status_display: string;
+  is_paid: boolean;
+  /** What the customer is shown for this payment. */
+  display_state: PaymentDisplayState;
+  display_state_display: string;
   failure_code: string;
   failure_reason: string;
   /** Set when the books and Razorpay disagree in a way code must not
    * settle on its own; cleared only by an admin signing it off. */
   needs_review: boolean;
   review_reason: string;
+  /** The identifiers an admin searches Razorpay's dashboard (or a
+   * support request) by: the transaction that carries this payment, its
+   * Razorpay order and its Razorpay payment. Null until one exists. */
+  internal_transaction_id: string | null;
+  razorpay_order_id: string | null;
+  razorpay_payment_id: string | null;
   created_at: string;
   updated_at: string;
   captured_at: string | null;
@@ -220,11 +344,28 @@ export interface AdminPaymentDetail extends AdminPayment {
   events: AdminPaymentEvent[];
 }
 
+/** The ways the books and Razorpay can disagree, by the backend's own
+ * code (services.FINDING_*). */
+export type ReconcileFindingCode =
+  | "internal_paid_razorpay_differs"
+  | "razorpay_captured_internal_pending"
+  | "amount_mismatch"
+  | "currency_mismatch"
+  | "missing_internal_transaction"
+  | "duplicate_transaction";
+
+export interface ReconcileFinding {
+  code: ReconcileFindingCode;
+  /** The backend's own sentence, with the specifics. */
+  detail: string;
+}
+
 /** What checking a payment against Razorpay found. `fetch_failed` means
  * the check itself couldn't run (nothing is flagged for that). */
 export interface ReconcileResult {
   status: "match" | "mismatch" | "fetch_failed" | "no_order";
   match: boolean | null;
+  findings?: ReconcileFinding[];
   razorpay_order_status?: string | null;
   razorpay_order_statuses?: Record<string, string | null>;
 }
@@ -232,4 +373,26 @@ export interface ReconcileResult {
 export interface ReconcileResponse {
   result: ReconcileResult;
   payment: AdminPaymentDetail;
+}
+
+/** The outcome chips on the admin payments page, as the backend's
+ * `outcome` filter spells them. */
+export type AdminOutcome =
+  | "successful"
+  | "failed"
+  | "pending"
+  | "verification_failed"
+  | "reconciliation_required";
+
+/** What is waiting for a person, counted by the backend. */
+export interface ReconciliationOverview {
+  needs_review: number;
+  /** Of those, how many involve money the books count as received. */
+  needs_review_settled: number;
+  needs_review_unsettled: number;
+  needs_review_advance: number;
+  needs_review_final: number;
+  verification_failed: number;
+  last_checked_at: string | null;
+  recent_findings: AdminPaymentEvent[];
 }

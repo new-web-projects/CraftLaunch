@@ -67,6 +67,6 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": [],
     "DEFAULT_THROTTLE_RATES": {
         "anon": None, "user": None, "login": None, "password_reset": None, "payment_action": None,
-        "payment_webhook": None,
+        "payment_refresh": None, "payment_webhook": None,
     },
 }

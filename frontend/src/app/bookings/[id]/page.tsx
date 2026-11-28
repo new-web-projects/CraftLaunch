@@ -2,8 +2,6 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import Link from "next/link";
-import { CreditCard } from "lucide-react";
 
 import { RequireAuth } from "@/components/auth/require-auth";
 import { AttachmentList } from "@/components/bookings/attachment-list";
@@ -14,6 +12,7 @@ import { RequirementsPanel } from "@/components/bookings/requirements-panel";
 import { RevisionPanel } from "@/components/bookings/revision-panel";
 import { StatusBadge } from "@/components/bookings/status-badge";
 import { Timeline } from "@/components/bookings/timeline";
+import { ProjectPaymentPanel } from "@/components/payments/project-payment-panel";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { useAuth } from "@/contexts/auth-context";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -411,12 +410,12 @@ function BookingDetailContent() {
         </div>
 
         <div className="space-y-6">
-          {showLifecyclePanels && (Boolean(isOwner) || isAdmin) && (
-            <Button variant="outline" className="w-full" asChild>
-              <Link href={`/bookings/${booking.id}/payment`}>
-                <CreditCard className="mr-1.5 h-3.5 w-3.5" /> View Payments
-              </Link>
-            </Button>
+          {/* The project's payment position, in the shape the backend gives
+              this viewer: the customer and an admin get the figures and a
+              link to the payment page; the assigned developer gets only
+              whether each phase is paid — no amounts, no link. */}
+          {showLifecyclePanels && (Boolean(isOwner) || isAdmin || isAssignedDeveloper) && (
+            <ProjectPaymentPanel bookingId={booking.id} showPaymentsLink={Boolean(isOwner) || isAdmin} />
           )}
 
           <Card>

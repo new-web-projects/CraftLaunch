@@ -380,7 +380,8 @@ history), it's just consumed inline rather than routed to its own URL.
    go through the same state machine (`payments/lifecycle.py`) and are
    both idempotent: verifying twice is harmless, and each webhook is
    recorded once, keyed on Razorpay's `x-razorpay-event-id`
-   (`WebhookEvent`).
+   (`WebhookEvent`). Part 7 adds a third source, the status refresh, and
+   routes all three through one settlement service (see Part 7 below).
 
 Payment instrument data (card, UPI, bank details) is never stored: only
 identifiers, amounts and statuses. The Key *Secret* and the webhook
@@ -409,8 +410,8 @@ comes back in each order response rather than from a build-time
 
 ## Setting up Razorpay
 
-1. In **Admin → Payment Settings** enter the Key ID, Key secret and
-   Webhook secret, choose **Sandbox** (test keys, `rzp_test_…`) or
+1. In **Admin → Integrations → Payment Settings** enter the Key ID, Key
+   secret and Webhook secret, choose **Sandbox** (test keys, `rzp_test_…`) or
    **Live** (`rzp_live_…`), and turn payments on only once a
    Sandbox checkout has worked end to end. The `RAZORPAY_*` variables in
    `backend/.env.example` only seed the first row on `migrate`.
@@ -421,7 +422,8 @@ comes back in each order response rather than from a build-time
    `refund.failed`. (`order.paid` is accepted and recorded but not acted
    on, so subscribing to it is optional; any other event is recorded as
    "unhandled" and ignored.) In Codespaces the forwarded API port must be
-   public for Razorpay to reach it.
+   public for Razorpay to reach it, and its host added to
+   `DJANGO_DEV_EXTRA_ALLOWED_HOSTS` (see `PAYMENTS.md`).
 3. Set **Payment Capture to Automatic** in the Dashboard. This app never
    calls Razorpay's capture endpoint, and it counts a payment as paid
    only once Razorpay reports it *captured*. Under manual capture every
@@ -444,15 +446,18 @@ person decides:
   15 minutes from cron or the platform's scheduled-job feature:
   `*/15 * * * * cd /app/backend && python manage.py reconcile_payments`.
   A disagreement writes a `RECONCILIATION_MISMATCH` audit event and sets
-  `Payment.needs_review`; a clean check logs nothing, so a frequent
-  schedule does not flood the audit trail.
+  `Payment.needs_review`; a clean check logs nothing per payment (since
+  Part 7 each run writes one `RECONCILIATION_OK` entry saying that it
+  happened — the admin screen's "last checked"), so a frequent schedule
+  does not flood the audit trail.
 - The same flag is set the moment a verification, a webhook or a refund
   report does not add up: an amount or currency that differs from the
   order, a status change the state machine forbids, a refund that
   contradicts what is recorded, or more than one paid order for the
   same payment.
 
-Admins work the queue in **Admin → Payments → Needs review**: *Details*
+Admins work the queue in **Admin → Payments** (the *Reconciliation
+required* chip, or the *Needs review* badge on a row): *Details*
 shows the Razorpay orders, transactions, refunds and the full audit
 trail; *Check with Razorpay* re-runs the comparison for that payment;
 *Mark reviewed* clears the flag and **requires a written note**. Each of
@@ -466,13 +471,18 @@ shows the same models read-only, and `PaymentEvent` rows are append-only
 - **Assigned developer** gets a narrower shape from the same endpoints
   (`DeveloperPaymentStatus` / `DeveloperPaymentSummary`): which phases
   are paid and their status, with no amounts, currency, payment ids,
-  gateway state or failure detail. They have no payment page;
-  `RequireRole` sends them to `/access-denied`. The allow-list is `_sees_financial_detail` in
+  gateway state or failure detail. They have no payment page
+  (`/bookings/<id>/payment` is for customers and admins; `RequireRole`
+  sends a developer to `/access-denied`), only the small status panel on
+  the project page. The allow-list is `_sees_financial_detail` in
   `payments/views.py`, so a role added later sees the narrow shape until
   someone adds it on purpose.
-- A customer-facing failure message is always a fixed, generic
-  sentence. The technical detail (Razorpay's error text, codes) goes
-  only into the admin-only audit event metadata.
+- A customer-facing failure message is either one of the app's fixed
+  sentences or, for a payment Razorpay itself reports as failed,
+  Razorpay's own `error_description` (Razorpay words it for the
+  customer); never an exception message. The technical detail (an
+  exception's type and message, codes) goes only into the admin-only
+  audit event metadata.
 
 ## Operations
 
@@ -482,9 +492,10 @@ shows the same models read-only, and `PaymentEvent` rows are append-only
   caller could dodge a throttle by sending its own header. Raise it if a
   CDN or load balancer sits in front of nginx.
 - Throttles: `payment_action` 20/min per user on order creation,
-  verification and the admin Razorpay check; `payment_webhook` 300/min
-  per calling address (its own scope so a busy day cannot make Razorpay's
-  retries get refused). Both are in `REST_FRAMEWORK` in
+  verification and the admin Razorpay check; `payment_refresh` 20/min per
+  user on the customer's "check status" call (Part 7); `payment_webhook`
+  300/min per calling address (its own scope so a busy day cannot make
+  Razorpay's retries get refused). All three are in `REST_FRAMEWORK` in
   `config/settings/base.py`.
 
 ## Known items carried forward on purpose (Part 6)
@@ -514,3 +525,219 @@ shows the same models read-only, and `PaymentEvent` rows are append-only
   against Razorpay's real HMAC scheme, but a Sandbox checkout against
   real test keys still has to be done once by whoever configures the
   account (step 1 above) before payments are switched on.
+
+---
+
+# Part 7: Payment Verification and the 50/50 Workflow
+
+Part 6 built the Razorpay foundation. Part 7 makes the money trustworthy
+and ties it to the project: one calculation, one frozen set of terms,
+one state machine that every source of payment news goes through, and a
+project that completes only on verified backend state.
+[`PAYMENTS.md`](PAYMENTS.md) is the operating guide (Test Mode setup,
+webhooks, the lifecycle, go-live); this section records how it is built
+and why.
+
+## One state machine, three sources of news
+
+The backend can learn that a payment succeeded in three ways: the
+customer's checkout verification, Razorpay's webhook, and the customer's
+status refresh (a button, plus a bounded poll while a payment is
+unconfirmed). Each validates what is specific to its own channel — the
+checkout signature and an order that belongs to this customer; the
+webhook's HMAC over the raw body and its event id; the refresh's own
+fetch of the order's payments from Razorpay — and then hands a
+*validated observation* to `PaymentSettlementService`
+(`record_payment`, `record_failure`, `record_pending`). That class is the
+only code that writes a payment's status from gateway news. It:
+
+- takes the row locks in one fixed order, payment then order, and
+  re-reads the payment under them, so two channels racing can neither
+  deadlock nor act on a stale read;
+- records the Razorpay payment once (`PaymentTransaction.razorpay_payment_id`
+  is unique) and applies the move through `lifecycle.TRANSITIONS`;
+- never un-pays: a late `payment.failed`, or a failure of a superseded
+  order, is recorded and changes nothing; a second capture against a
+  phase that is already paid is kept and flagged as a possible double
+  charge;
+- flags rather than guesses: an amount or currency that differs from the
+  order, a Razorpay payment already recorded against a different order,
+  or a move the state machine forbids becomes a `RECONCILIATION_MISMATCH`
+  entry plus `Payment.needs_review` — never a changed status or amount.
+
+Once the money is committed, `PaymentFinalizationService` works out what
+it means for the project. That is a separate step on purpose: the
+payment is a fact the moment Razorpay confirms it, and the project
+catching up may fail and be repeated — by the next refresh, a later
+webhook, the delivery hook or `reconcile_payments` — without ever
+risking the money record. Each step is safe to run twice.
+
+## Frozen terms and the calculation
+
+- `ProjectPriceSnapshot` holds all of a project's agreed terms: price,
+  currency, the advance percentage, the advance and final amounts and the
+  package they came from. It is written once, at the first order, and
+  cannot be changed or deleted. Migrations `0005`–`0007` add the new
+  columns as nullable, back-fill every existing snapshot at 50/50 from
+  its own agreed price, then make the amounts mandatory and add database
+  constraints (positive parts, a split between 1 and 99%, and parts that
+  add up to the price).
+- `PaymentCalculationService` is the one place amounts are worked out.
+  The **advance** is the snapshot's advance amount. The **final** is the
+  *remaining balance*: the agreed price minus what has been verified as
+  paid (settled payments only), never below zero — which is the
+  snapshot's final amount whenever the advance was paid in full. The
+  advance percentage defaults to 50 and is stored on each snapshot, so
+  changing the default later cannot move a project that already has
+  terms.
+- The browser never supplies an amount: the order endpoints take no body
+  and the verify endpoint reads three strings.
+
+## What the customer is shown
+
+`lifecycle.display_state` is the one function that turns a payment
+(status, review flag, whether the phase is due) into one of nine display
+states — Not due, Due, Processing, Verification pending, Paid, Failed,
+Cancelled, Reconciliation required and Refunded — and the backend sends
+it with every payment. The frontend renders it, together with `is_paid`
+and `*_can_pay`, and never maps a raw status to a label, so it cannot
+invent a "Paid". (The specification names eight states; a fully
+refunded phase is neither paid nor failed, so it gets a ninth.) Money that
+was received always shows as Paid, even when the payment is flagged: a
+flag does not un-pay a customer. The project's one-line position —
+Advance pending, Advance paid, Final payment pending, Fully paid — plus
+which phases are paid is all a developer sees.
+
+## Work and completion follow verified state
+
+- **Work.** A settled advance is what makes a project eligible
+  (`PaymentCalculationService.is_work_eligible`, which is also what
+  `ProjectLifecycleService.start_project` asks). The payment code never
+  moves the project itself.
+- **Final payment** is payable from `ready_for_delivery` or `delivered`,
+  once the advance is settled. Nothing is payable on a completed project,
+  whatever the payment rows say.
+- **Completion.** `ProjectCompletionService.complete_if_ready` completes
+  a project through the existing state machine
+  (`BookingService.transition_status`) when it is `delivered`, a delivery
+  is on record, the whole agreed price is accounted for by settled
+  payments and no payment of the project is waiting for review. It locks
+  the booking row and re-reads its status, so every trigger — the final
+  payment settling through any channel, `DeliveryService.submit_delivery`,
+  an admin closing a review that was holding the project, the customer's
+  refresh, the `reconcile_payments` sweep — produces exactly one
+  completion, one set of timeline entries and one set of notifications.
+  A checkout "success" in the browser is never a trigger.
+
+## The ledger and reconciliation
+
+`PaymentEvent` is the append-only ledger. Part 7 adds the rest of its
+vocabulary (`PAYMENT_ATTEMPTED`, `PAYMENT_AUTHORIZED`,
+`SIGNATURE_VERIFIED`, `SIGNATURE_FAILED`, `WEBHOOK_DUPLICATE`,
+`AMOUNT_MISMATCH`, `CURRENCY_MISMATCH`, `FINAL_PAYMENT_ELIGIBLE`,
+`PROJECT_PAYMENT_COMPLETED`) beside the Part 6 names, which stay as they
+are because renaming a stored value would rewrite history. The
+specification's `PAYMENT_CAPTURED`, `PAYMENT_FAILED` and
+`RECONCILIATION_REQUIRED` are the stored `CAPTURED`, `FAILED` and
+`RECONCILIATION_MISMATCH` (together with `Payment.needs_review`);
+`PAYMENTS.md` has the full mapping.
+
+`reconcile_payments` now first completes any delivered, fully paid
+project that a crash left half-done (that needs no gateway), then checks
+in-flight payments as before, and writes one `RECONCILIATION_OK` entry
+per run. Its findings carry a code (`internal_paid_razorpay_differs`,
+`razorpay_captured_internal_pending`, `amount_mismatch`,
+`currency_mismatch`, `missing_internal_transaction`,
+`duplicate_transaction`) and still only record: a check never changes a
+status or an amount. A payment under review blocks a new order for its
+phase, and blocks the project completing, until an admin marks it
+reviewed with a note.
+
+## Frontend
+
+- Routes: `/bookings/<id>/payment` (customers and admins — an admin can
+  look, not pay), `/dashboard/payments` and `/dashboard/payments/<paymentId>`
+  (customers), `/admin/payments`. A developer gets a status panel on the
+  project page and nothing else.
+- `payment-phase-section.tsx` renders one phase and is the single place
+  where money received wins: `isPaid` (the backend's `is_paid`, or a Paid
+  display state) decides the state that is shown, so a paid phase is never
+  also pending, failed or cancelled. Buttons are disabled while an action
+  is in flight, so a double click makes one request, and a page refresh
+  mid-payment shows what the backend says rather than remembered state.
+- `usePaymentPolling` asks the backend again every 6 seconds, at most 10
+  times, one request at a time (a chain of timeouts rather than an
+  interval), and only for customers; the backend allows 20 refreshes a
+  minute. After that the customer's own *Check Status* button is what is
+  left.
+- Source-level tests (`payment-source-security.test.ts`) fail if payment
+  UI code holds a secret, does arithmetic or parsing on money, derives
+  "paid" from a raw status, writes to the console or to storage, injects
+  HTML, or loads a script from anywhere but Razorpay Checkout.
+
+## Database integrity
+
+Beyond Part 6's rules: one `Payment` per booking and phase; positive
+payment, order and snapshot amounts; at most one live order per payment;
+unique Razorpay order ids, payment ids and webhook event ids; the
+snapshot constraints above; and `PROTECT` on the foreign keys from
+payments to bookings, customers, orders, transactions and refunds, so
+deleting a booking or a user cannot take payment history with it.
+`PaymentEvent` and `ProjectPriceSnapshot` refuse updates and deletes in
+the model, and every payment model is read-only in the Django admin.
+Django declares these foreign keys without `ON DELETE` actions and carries
+out `PROTECT`, `CASCADE` and `SET_NULL` itself, so in PostgreSQL every one
+of them is `NO ACTION`: a hand-written `DELETE` of a row that is still
+referenced is refused by the database at commit. Two links are `SET_NULL`
+on purpose — a ledger entry's `actor` and a price snapshot's `package` —
+so removing an admin or developer account, or a package, blanks that link
+and keeps the history. A customer who has payments cannot be deleted.
+
+## Operations (Part 7)
+
+- `DJANGO_DEV_EXTRA_ALLOWED_HOSTS` (development only) adds hostnames to
+  the localhost ones, for receiving a webhook through a tunnel. It is
+  deliberately not the production `DJANGO_ALLOWED_HOSTS`, so a `.env`
+  copied from the example cannot lock localhost out.
+- Schedule `reconcile_payments` and watch `WebhookEvent` rows that carry
+  an error: Razorpay disables a webhook that keeps failing for 24 hours.
+  Both are covered, with Razorpay's own rules, in `PAYMENTS.md`.
+
+## Known items carried forward on purpose (Part 7)
+
+- **Paying the final amount completes a delivered project.** The
+  specification completes a project on verified backend state, not on the
+  checkout, so settling the final payment of a delivered project is
+  treated as accepting the delivery (`ProjectDelivery.accepted_at` is
+  set), and a project paid ahead of delivery completes the moment it is
+  delivered. The customer is told so (`completes_on_delivery`), but a
+  customer who wants to ask for a revision has to do it before the
+  balance is settled.
+- **Refunds are recorded, not started.** A processed refund moves a
+  payment to Partially refunded or Refunded and the ledger records it, but
+  nothing here initiates one; `REFUNDED` stays a dead end for the
+  customer, as in Part 6.
+- **Immutability is enforced by the application, not by the database.**
+  `PaymentEvent` and `ProjectPriceSnapshot` raise on update and delete,
+  and the Django admin offers no change or delete. There are no database
+  triggers, so a queryset `update` or `delete`, or the cascade from
+  deleting a `Payment` (`PaymentEvent.payment` is `CASCADE`), would
+  bypass the model's own checks; nothing in the project does either.
+- **The concurrency tests prove the most on PostgreSQL.** The test
+  settings use in-memory SQLite, which serialises writers, so the
+  row-lock tests only demonstrate the locking on PostgreSQL. Run the
+  payments suite against a throwaway PostgreSQL server before a release
+  (`PAYMENTS.md`, "Testing").
+- **The Next.js dev proxy and trailing slashes.** In a local test of
+  this repository's `next.config.ts`, Next.js 16.2.11's `/api` proxy
+  dropped the trailing slash from forwarded requests, which the webhook
+  endpoint needs. Razorpay should therefore be pointed at Django directly
+  (`PAYMENTS.md`, "Test webhooks on your own machine"). Worth confirming
+  in a real Codespace; not changed here because it is outside this part.
+- **One secret per webhook.** Only a single webhook secret is stored, so
+  an older request that Razorpay retries after a rotation fails
+  verification and is retried until it ages out; `reconcile_payments`
+  covers anything that was missed.
+- **Pre-existing, unchanged, and outside this part:** the bundled nginx
+  config sending every `/admin/` request to Django (see Part 6), and the
+  question of how long to keep `WebhookEvent.payload`.

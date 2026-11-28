@@ -7,13 +7,18 @@ revisions; developers accept work, manage the timeline, and deliver it;
 admins configure everything else — site branding, storage provider,
 payment settings, and theme — from a single Admin Panel.
 
-**This repository is at Part 6: Razorpay Payment Foundation.** Accounts
-and sessions, the package catalog, bookings through acceptance,
-timeline, milestones, revisions and delivery, the Admin Panel's global
-settings, and Razorpay payments (an advance and a final payment per
-project, verified server-side and by webhook) are all live. Refunds are
-recorded when Razorpay reports them but cannot be started from here yet
-— see [Pending features](#pending-features).
+**This repository is at Part 7: Payment Verification and the 50/50
+Payment Workflow.** Accounts and sessions, the package catalog,
+bookings through acceptance, timeline, milestones, revisions and
+delivery, the Admin Panel's global settings, and Razorpay payments are
+all live. A project is paid in two halves — an advance of 50% before
+work starts and the balance (the agreed price minus what has been
+verified as paid) once it is ready for delivery. Nothing the browser
+reports is believed: the checkout result, Razorpay's signed webhook and
+a "check status" refresh all feed one backend state machine, and a
+project completes only when its delivery and its final payment are
+verified. Refunds are recorded when Razorpay reports them but cannot be
+started from here yet — see [Pending features](#pending-features).
 
 ## Tech stack
 
@@ -24,7 +29,7 @@ recorded when Razorpay reports them but cannot be started from here yet
 | Database  | PostgreSQL (Neon)                                               |
 | Cache     | Redis (rate limiting / throttling)                               |
 | Storage   | AWS S3 or Cloudinary, admin-switchable (abstraction live since Part 3) |
-| Payments  | Razorpay — Orders, Checkout and signed webhooks (Part 6)        |
+| Payments  | Razorpay — Orders, Checkout and signed webhooks (Parts 6–7)     |
 | Auth      | JWT + refresh tokens (httpOnly cookie), role-based access        |
 
 ## Folder structure
@@ -37,12 +42,12 @@ craftlaunch/
 │       ├── accounts/       Users, roles, profiles, JWT auth and sessions (Part 2)
 │       ├── core/           Shared abstract model mixins (Part 3)
 │       ├── catalog/        Categories, types, packages, features (Part 3)
-│       ├── bookings/       Bookings, attachments, timeline, lifecycle (Parts 3, 5)
+│       ├── bookings/       Bookings, attachments, timeline, lifecycle (Parts 3, 5, 7)
 │       ├── configuration/  Admin-editable site, storage, email and payment settings (Part 4)
-│       └── payments/       Razorpay orders, verification, webhooks, reconciliation (Part 6)
+│       └── payments/       Razorpay orders, verification, webhooks, the 50/50 workflow, reconciliation (Parts 6, 7)
 ├── shared/         Cross-language constants, types and test contracts
 ├── deployment/     Dockerfiles, docker-compose, nginx
-├── docs/           Architecture notes
+├── docs/           Architecture notes and the payments guide
 ├── scripts/        setup.sh, dev.sh
 └── .github/        CI workflow
 ```
@@ -75,11 +80,18 @@ docker compose -f deployment/docker-compose.yml up --build
 
 ## Taking payments
 
-Payments are off until an admin turns them on. In **Admin → Payment
-Settings** enter the Razorpay keys, choose Sandbox or Live, and add the
-webhook in the Razorpay Dashboard, with Payment Capture set to
-Automatic. The exact URL, events and the reconciliation job are in the
-"Part 6" section of [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Payments are off until an admin turns them on. In **Admin → Integrations
+→ Payment Settings** enter the Razorpay keys, choose Sandbox or Live and
+save the webhook secret, then tick **Enable payment gateway**; turn on
+**Payments** under **Site Configuration → Feature Flags** to make the
+advance a requirement for starting work. Add the webhook in the Razorpay
+Dashboard, leave automatic capture on, and schedule
+`python manage.py reconcile_payments`.
+
+[`docs/PAYMENTS.md`](docs/PAYMENTS.md) is the working guide: Test Mode
+setup step by step, every environment variable, the exact webhook URL and
+events, testing webhooks from a local machine, the payment lifecycle and
+50/50 rules, the security rules, reconciliation and a go-live checklist.
 Never commit real keys: `backend/.env` and `frontend/.env.local` are
 gitignored and the `.env.example` files document every variable.
 
@@ -97,23 +109,35 @@ npm run lint && npm test && npm run build
 
 The backend suite covers authentication and session revocation, role
 permissions, the catalog, bookings and the project lifecycle, the
-settings API, and the payment flow end to end: amount and paise
-handling, price snapshots, order creation and ownership checks,
-signature and amount/currency verification, duplicate orders and
-verifications, webhook signing and idempotency, refunds, state
-transitions, reconciliation and the manual-review workflow, and what
-each role is allowed to see. The frontend suite covers the payment
-page and its states, the admin payments screen, booking-name
-validation (against the same accept/reject cases the backend runs, in
-`shared/contracts/`) and money formatting.
+settings API, and the payment flow end to end: the 50/50 split and the
+frozen price snapshot, amount and paise handling, order creation and
+ownership checks, signature and amount/currency verification, duplicate
+orders, verifications and webhooks, a checkout, a webhook and a status
+refresh arriving in any order, completing a project from verified
+payments, refunds, state transitions, reconciliation and the
+manual-review workflow, concurrency, and what each role is allowed to
+see. The concurrency and migration tests are only fully meaningful on
+PostgreSQL — see the Testing section of
+[`docs/PAYMENTS.md`](docs/PAYMENTS.md). The frontend suite covers the
+payment page and each of its states (including double-clicks, refreshes
+and bounded polling), the customer payment dashboard, the admin payments
+screen, source-level rules that keep money arithmetic and secrets out of
+the browser, booking-name validation (against the same accept/reject
+cases the backend runs, in `shared/contracts/`) and money formatting.
 
 ## Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — settings structure,
   environment variables, deployment topology, JWT/cookie design, role
   isolation, the catalog/booking data model, the storage abstraction,
-  and (Part 6) how a payment moves, Razorpay setup, reconciliation and
-  what is carried forward on purpose.
+  and (Parts 6 and 7) how a payment moves, how the three ways of
+  learning about a payment converge, how a project completes, and what
+  is carried forward on purpose.
+- [`docs/PAYMENTS.md`](docs/PAYMENTS.md) — Razorpay Test Mode setup,
+  environment variables, webhooks (including local testing and
+  production requirements), the payment lifecycle, the 50/50
+  calculation, security rules, reconciliation, the API, troubleshooting
+  and the go-live checklist, with Razorpay's documentation as sources.
 - [`shared/README.md`](shared/README.md) — why constants are
   duplicated across `frontend/` and `backend/`, how the shared test
   contracts keep the two sides in step, and when that should change.

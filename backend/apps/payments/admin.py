@@ -125,6 +125,12 @@ class WebhookEventAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
 
 @admin.register(ProjectPriceSnapshot)
 class ProjectPriceSnapshotAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ("booking", "agreed_price", "currency", "snapshotted_at")
-    search_fields = ("booking__website_name", "booking__id")
+    list_display = (
+        "booking", "package_name", "agreed_price", "advance_amount", "final_amount", "advance_percent", "currency",
+        "snapshotted_at",
+    )
+    search_fields = ("booking__website_name", "booking__id", "package_name")
+    # Every field, the terms included — a snapshot is the record of what
+    # was agreed, and (see ProjectPriceSnapshot.save/delete) is frozen at
+    # the model level as well as here.
     readonly_fields = [f.name for f in ProjectPriceSnapshot._meta.fields]

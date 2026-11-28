@@ -12,7 +12,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { paymentsApi } from "@/lib/payments-api";
 import { formatMoney } from "@/lib/utils";
 import { ApiError } from "@/types/auth";
-import type { AdminPaymentDetail, ReconcileResult } from "@/types/payments";
+import type { AdminPaymentDetail, ReconcileFinding, ReconcileFindingCode, ReconcileResult } from "@/types/payments";
+import { PaymentStateBadge } from "./payment-state-badge";
 
 /** What each outcome of "check with Razorpay" means, keyed by the
  * backend's own result status. */
@@ -22,6 +23,22 @@ const RECONCILE_MESSAGES: Record<ReconcileResult["status"], string> = {
   fetch_failed: "Couldn't reach Razorpay, so nothing was checked and nothing was changed.",
   no_order: "There is no Razorpay order for this payment yet, so there is nothing to check.",
 };
+
+/** The six ways the books and Razorpay can disagree, named for an admin.
+ * The backend's own sentence (`detail`) follows each, with the specifics. */
+const FINDING_LABELS: Record<ReconcileFindingCode, string> = {
+  internal_paid_razorpay_differs: "Recorded as paid here, but Razorpay disagrees",
+  razorpay_captured_internal_pending: "Captured at Razorpay, but not yet paid here",
+  amount_mismatch: "Amount differs from the order",
+  currency_mismatch: "Currency differs from the order",
+  missing_internal_transaction: "Razorpay captured a payment we have no record of",
+  duplicate_transaction: "More than one captured payment (possible double charge)",
+};
+
+interface Notice {
+  message: string;
+  findings: ReconcileFinding[];
+}
 
 interface AdminPaymentDetailPanelProps {
   paymentId: string;
@@ -45,7 +62,7 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
   const [note, setNote] = useState("");
 
@@ -95,7 +112,7 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
       async () => {
         const { result, payment } = await paymentsApi.adminReconcilePayment(paymentId);
         setDetail(payment);
-        setNotice(RECONCILE_MESSAGES[result.status]);
+        setNotice({ message: RECONCILE_MESSAGES[result.status], findings: result.findings ?? [] });
         onChanged?.(payment);
       },
       "Couldn't check this payment with Razorpay."
@@ -111,7 +128,7 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
         const payment = await paymentsApi.adminResolveReview(paymentId, trimmed);
         setDetail(payment);
         setNote("");
-        setNotice("Review recorded.");
+        setNotice({ message: "Review recorded.", findings: [] });
         onChanged?.(payment);
       },
       "Couldn't record the review."
@@ -129,7 +146,7 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
           <div>
             <AlertTitle>Marked for review</AlertTitle>
             <AlertDescription>
-              <p>{detail.review_reason || "This payment disagrees with Razorpay."}</p>
+              <p className="break-words">{detail.review_reason || "This payment disagrees with Razorpay."}</p>
               <form onSubmit={handleResolve} className="mt-3 space-y-2 text-foreground">
                 <Label htmlFor={`review-note-${detail.id}`}>Review note</Label>
                 <Textarea
@@ -153,11 +170,35 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
           <AlertDescription>{actionError}</AlertDescription>
         </Alert>
       )}
-      {notice && (
+      {notice && notice.findings.length === 0 && (
         <Alert variant="success" role="status">
-          <AlertDescription>{notice}</AlertDescription>
+          <AlertDescription>{notice.message}</AlertDescription>
         </Alert>
       )}
+      {notice && notice.findings.length > 0 && (
+        <Alert variant="destructive" role="status">
+          <AlertTriangle />
+          <div>
+            <AlertTitle>{notice.message}</AlertTitle>
+            <AlertDescription>
+              <ul className="mt-1 list-disc space-y-1 pl-4">
+                {notice.findings.map((finding, index) => (
+                  <li key={`${finding.code}-${index}`} className="break-words">
+                    <span className="font-medium">{FINDING_LABELS[finding.code] ?? finding.code}.</span> {finding.detail}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs">Nothing was changed or corrected. Each finding is recorded in the audit trail.</p>
+            </AlertDescription>
+          </div>
+        </Alert>
+      )}
+
+      {/* A div, not a p: the badge is a div, and a div can't sit inside a p. */}
+      <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+        The customer sees this payment as
+        <PaymentStateBadge state={detail.display_state} label={detail.display_state_display} />
+      </div>
 
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onClick={handleReconcile} disabled={busy !== null}>
@@ -176,18 +217,18 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
         ) : (
           <ul className="space-y-2">
             {detail.orders.map((order) => (
-              <li key={order.id} className="rounded-md border border-border p-3">
+              <li key={order.id} className="min-w-0 rounded-md border border-border p-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-xs text-foreground">{order.razorpay_order_id}</span>
+                  <span className="min-w-0 break-all font-mono text-xs text-foreground">{order.razorpay_order_id}</span>
                   <Badge variant="outline">{order.status}</Badge>
                   <span className="text-muted-foreground">{formatMoney(order.amount, order.currency)}</span>
                 </div>
                 {order.transactions.length > 0 && (
                   <ul className="mt-2 space-y-1.5 border-l border-border pl-3">
                     {order.transactions.map((transaction) => (
-                      <li key={transaction.id}>
+                      <li key={transaction.id} className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-xs text-foreground">{transaction.razorpay_payment_id}</span>
+                          <span className="min-w-0 break-all font-mono text-xs text-foreground">{transaction.razorpay_payment_id}</span>
                           <Badge variant="outline">{transaction.status}</Badge>
                           {transaction.method && <span className="text-muted-foreground">{transaction.method}</span>}
                         </div>
@@ -196,7 +237,7 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
                             {transaction.refunds.map((refund) => (
                               <li key={refund.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
                                 <span>Refund</span>
-                                <span className="font-mono text-xs">{refund.razorpay_refund_id ?? refund.id}</span>
+                                <span className="min-w-0 break-all font-mono text-xs">{refund.razorpay_refund_id ?? refund.id}</span>
                                 <span>{formatMoney(refund.amount, order.currency)}</span>
                                 <Badge variant="outline">{refund.status_display}</Badge>
                               </li>
@@ -220,14 +261,14 @@ export function AdminPaymentDetailPanel({ paymentId, onChanged }: AdminPaymentDe
         ) : (
           <ol className="space-y-2">
             {detail.events.map((event) => (
-              <li key={event.id} className="rounded-md bg-muted/40 px-3 py-2">
+              <li key={event.id} className="min-w-0 rounded-md bg-muted/40 px-3 py-2">
                 <div className="flex flex-wrap items-baseline justify-between gap-x-3">
                   <span className="font-medium text-foreground">{event.event_type_display}</span>
                   <span className="text-xs text-muted-foreground">{new Date(event.created_at).toLocaleString()}</span>
                 </div>
-                <p className="text-muted-foreground">{event.description}</p>
+                <p className="break-words text-muted-foreground">{event.description}</p>
                 {event.actor && (
-                  <p className="text-xs text-muted-foreground">By {event.actor.full_name || event.actor.username}</p>
+                  <p className="break-words text-xs text-muted-foreground">By {event.actor.full_name || event.actor.username}</p>
                 )}
               </li>
             ))}

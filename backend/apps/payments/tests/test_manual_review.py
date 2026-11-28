@@ -350,7 +350,7 @@ class ReconcileTests(ReviewFixtureMixin, TestCase):
     def test_a_payment_with_no_order_has_nothing_to_compare(self):
         payment = self.make_payment(Payment.Status.CREATED)
         result = ReconciliationService.reconcile(payment)
-        self.assertEqual(result, {"status": "no_order", "match": None})
+        self.assertEqual(result, {"status": "no_order", "match": None, "findings": []})
 
     def test_a_match_is_logged_by_default_and_silent_when_asked(self):
         payment = self.make_payment(Payment.Status.ORDER_CREATED)

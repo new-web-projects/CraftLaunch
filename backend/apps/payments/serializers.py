@@ -6,6 +6,25 @@ from .models import Payment, PaymentEvent, PaymentOrder, PaymentTransaction, Ref
 from .services import RazorpayClientFactory
 
 
+def _transactions_newest_first(payment: Payment) -> list[PaymentTransaction]:
+    """Every gateway attempt on a payment, newest first — read through the
+    prefetch cache when the view loaded one, so a list of payments is not
+    a query per row."""
+    orders = sorted(payment.orders.all(), key=lambda o: (o.created_at, str(o.id)), reverse=True)
+    transactions: list[PaymentTransaction] = []
+    for order in orders:
+        transactions.extend(sorted(order.transactions.all(), key=lambda t: (t.created_at, str(t.id)), reverse=True))
+    return transactions
+
+
+def _settling_transaction(payment: Payment) -> PaymentTransaction | None:
+    """The transaction that carries this payment: the latest captured one,
+    or — for a payment that never settled — the latest attempt."""
+    transactions = _transactions_newest_first(payment)
+    captured = [t for t in transactions if t.status == PaymentTransaction.Status.CAPTURED]
+    return (captured or transactions or [None])[0]
+
+
 class PaymentOrderResponseSerializer(serializers.ModelSerializer):
     """
     What the frontend gets back after creating an order — deliberately
@@ -37,9 +56,10 @@ class PaymentVerifySerializer(serializers.Serializer):
     nothing else. The frontend cannot send a status or an amount here;
     every one of those is looked up server-side."""
 
-    razorpay_order_id = serializers.CharField(max_length=64)
-    razorpay_payment_id = serializers.CharField(max_length=64)
-    razorpay_signature = serializers.CharField(max_length=255)
+    # Input only: nothing here is ever sent back out of this serializer.
+    razorpay_order_id = serializers.CharField(max_length=64, write_only=True)
+    razorpay_payment_id = serializers.CharField(max_length=64, write_only=True)
+    razorpay_signature = serializers.CharField(max_length=255, write_only=True)
 
 
 class PaymentSerializer(serializers.ModelSerializer):
@@ -51,12 +71,18 @@ class PaymentSerializer(serializers.ModelSerializer):
     phase_display = serializers.CharField(source="get_phase_display", read_only=True)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     is_paid = serializers.BooleanField(source="is_settled", read_only=True)
+    # The state the page shows (Due, Processing, Verification pending, Paid,
+    # Failed, Cancelled, Reconciliation required, Refunded) — the backend's
+    # decision from the payment's status; the page never maps a raw status
+    # to a label of its own, and never says "Paid" unless this does.
+    display_state = serializers.CharField(read_only=True)
+    display_state_display = serializers.CharField(read_only=True)
 
     class Meta:
         model = Payment
         fields = [
             "id", "phase", "phase_display", "amount", "currency", "status", "status_display", "is_paid",
-            "created_at", "updated_at", "captured_at", "failure_reason",
+            "display_state", "display_state_display", "created_at", "updated_at", "captured_at", "failure_reason",
         ]
         read_only_fields = fields
 
@@ -88,22 +114,91 @@ class PaymentHistoryItemSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     website_name = serializers.CharField(source="booking.website_name", read_only=True)
     booking_id = serializers.UUIDField(source="booking.id", read_only=True)
+    is_paid = serializers.BooleanField(source="is_settled", read_only=True)
+    display_state = serializers.CharField(read_only=True)
+    display_state_display = serializers.CharField(read_only=True)
     transaction_reference = serializers.SerializerMethodField()
 
     class Meta:
         model = Payment
         fields = [
             "id", "booking_id", "website_name", "phase", "phase_display", "amount", "currency",
-            "status", "status_display", "transaction_reference", "created_at", "captured_at",
+            "status", "status_display", "is_paid", "display_state", "display_state_display",
+            "transaction_reference", "created_at", "captured_at",
         ]
         read_only_fields = fields
 
     def get_transaction_reference(self, payment):
-        latest_order = payment.orders.order_by("-created_at").first()
-        if not latest_order:
-            return None
-        txn = latest_order.transactions.filter(status=PaymentTransaction.Status.CAPTURED).order_by("-created_at").first()
-        return txn.razorpay_payment_id if txn else None
+        transaction_row = next(
+            (t for t in _transactions_newest_first(payment) if t.status == PaymentTransaction.Status.CAPTURED), None
+        )
+        return transaction_row.razorpay_payment_id if transaction_row else None
+
+
+class CustomerPaymentAttemptSerializer(serializers.ModelSerializer):
+    """One order — one attempt at paying — as the customer who made it
+    sees it. `payment_reference` is the Razorpay payment id of the
+    captured payment on that order (what they would quote to support);
+    never a signature, never a raw gateway response."""
+
+    status_display = serializers.CharField(source="get_status_display", read_only=True)
+    payment_reference = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PaymentOrder
+        fields = [
+            "id", "razorpay_order_id", "amount", "currency", "status", "status_display", "payment_reference",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_payment_reference(self, order):
+        captured = [t for t in order.transactions.all() if t.status == PaymentTransaction.Status.CAPTURED]
+        captured.sort(key=lambda t: (t.created_at, str(t.id)), reverse=True)
+        return captured[0].razorpay_payment_id if captured else None
+
+
+class CustomerRefundSerializer(serializers.ModelSerializer):
+    """A refund on the customer's own payment: how much, and where it
+    stands. Not Razorpay's refund id, not the reason an admin recorded."""
+
+    status_display = serializers.CharField(source="get_status_display", read_only=True)
+
+    class Meta:
+        model = Refund
+        fields = ["id", "amount", "status", "status_display", "created_at", "processed_at"]
+        read_only_fields = fields
+
+
+class CustomerPaymentDetailSerializer(PaymentSerializer):
+    """One of the customer's own payments in full: the same fields as the
+    summary row, which project it belongs to, every attempt at paying it
+    and any refunds. Everything here is the backend's; the page computes
+    nothing."""
+
+    booking_id = serializers.UUIDField(source="booking.id", read_only=True)
+    website_name = serializers.CharField(source="booking.website_name", read_only=True)
+    project_status = serializers.CharField(source="booking.status.label", read_only=True)
+    attempts = serializers.SerializerMethodField()
+    refunds = serializers.SerializerMethodField()
+
+    class Meta(PaymentSerializer.Meta):
+        fields = PaymentSerializer.Meta.fields + ["booking_id", "website_name", "project_status", "attempts", "refunds"]
+        read_only_fields = fields
+
+    def get_attempts(self, payment):
+        orders = sorted(payment.orders.all(), key=lambda o: (o.created_at, str(o.id)), reverse=True)
+        return CustomerPaymentAttemptSerializer(orders, many=True, context=self.context).data
+
+    def get_refunds(self, payment):
+        refunds = [
+            refund
+            for order in payment.orders.all()
+            for transaction_row in order.transactions.all()
+            for refund in transaction_row.refunds.all()
+        ]
+        refunds.sort(key=lambda r: (r.created_at, str(r.id)), reverse=True)
+        return CustomerRefundSerializer(refunds, many=True, context=self.context).data
 
 
 class ProjectPaymentSummarySerializer(serializers.Serializer):
@@ -122,6 +217,8 @@ class ProjectPaymentSummarySerializer(serializers.Serializer):
     final_percent = serializers.IntegerField()
     amount_paid = serializers.DecimalField(max_digits=10, decimal_places=2)
     amount_due = serializers.DecimalField(max_digits=10, decimal_places=2)
+    overpaid_amount = serializers.DecimalField(max_digits=10, decimal_places=2)
+    amount_refunded = serializers.DecimalField(max_digits=10, decimal_places=2)
     percent_paid = serializers.IntegerField()
     current_phase = serializers.CharField(allow_null=True)
     current_phase_display = serializers.CharField()
@@ -131,6 +228,16 @@ class ProjectPaymentSummarySerializer(serializers.Serializer):
     final_payment_status = serializers.CharField(allow_null=True)
     is_advance_captured = serializers.BooleanField()
     is_final_captured = serializers.BooleanField()
+    is_fully_paid = serializers.BooleanField()
+    advance_state = serializers.CharField()
+    advance_state_display = serializers.CharField()
+    final_state = serializers.CharField()
+    final_state_display = serializers.CharField()
+    project_payment_status = serializers.CharField()
+    project_payment_status_display = serializers.CharField()
+    needs_review = serializers.BooleanField()
+    work_eligible = serializers.BooleanField()
+    completes_on_delivery = serializers.BooleanField()
     gateway_enabled = serializers.BooleanField()
     advance_can_pay = serializers.BooleanField()
     advance_blocked_reason = serializers.CharField(allow_null=True)
@@ -148,6 +255,12 @@ class DeveloperPaymentSummarySerializer(serializers.Serializer):
     final_payment_status = serializers.CharField(allow_null=True)
     is_advance_captured = serializers.BooleanField()
     is_final_captured = serializers.BooleanField()
+    # Where the project's money stands, and whether work may begin — the
+    # two things a developer needs. Nothing here says anything about
+    # amounts, payment ids, failures or a review in progress.
+    project_payment_status = serializers.CharField()
+    project_payment_status_display = serializers.CharField()
+    work_eligible = serializers.BooleanField()
 
 
 # ---- Admin-facing (read-only, per "admin must NOT be able to edit
@@ -157,7 +270,10 @@ class DeveloperPaymentSummarySerializer(serializers.Serializer):
 class PaymentEventSerializer(serializers.ModelSerializer):
     actor = PublicUserSummarySerializer(read_only=True)
     event_type_display = serializers.CharField(source="get_event_type_display", read_only=True)
-    payment_id = serializers.UUIDField(source="payment.id", read_only=True, allow_null=True)
+    # The foreign key's own column, not `payment.id`: reading the payment
+    # object would cost a query per event in a list that spans payments
+    # (the reconciliation overview's recent findings).
+    payment_id = serializers.UUIDField(read_only=True, allow_null=True)
 
     class Meta:
         model = PaymentEvent
@@ -204,16 +320,36 @@ class AdminPaymentSerializer(serializers.ModelSerializer):
     customer = PublicUserSummarySerializer(read_only=True)
     website_name = serializers.CharField(source="booking.website_name", read_only=True)
     booking_id = serializers.UUIDField(source="booking.id", read_only=True)
+    is_paid = serializers.BooleanField(source="is_settled", read_only=True)
+    display_state = serializers.CharField(read_only=True)
+    display_state_display = serializers.CharField(read_only=True)
+    internal_transaction_id = serializers.SerializerMethodField()
+    razorpay_order_id = serializers.SerializerMethodField()
+    razorpay_payment_id = serializers.SerializerMethodField()
     orders = PaymentOrderSerializer(many=True, read_only=True)
 
     class Meta:
         model = Payment
         fields = [
             "id", "booking_id", "website_name", "customer", "phase", "phase_display", "amount", "currency",
-            "status", "status_display", "failure_code", "failure_reason", "needs_review", "review_reason",
+            "status", "status_display", "is_paid", "display_state", "display_state_display",
+            "failure_code", "failure_reason", "needs_review", "review_reason",
+            "internal_transaction_id", "razorpay_order_id", "razorpay_payment_id",
             "created_at", "updated_at", "captured_at", "orders",
         ]
         read_only_fields = fields
+
+    def get_internal_transaction_id(self, payment):
+        transaction_row = _settling_transaction(payment)
+        return str(transaction_row.id) if transaction_row else None
+
+    def get_razorpay_order_id(self, payment):
+        orders = sorted(payment.orders.all(), key=lambda o: (o.created_at, str(o.id)), reverse=True)
+        return orders[0].razorpay_order_id if orders else None
+
+    def get_razorpay_payment_id(self, payment):
+        transaction_row = _settling_transaction(payment)
+        return transaction_row.razorpay_payment_id if transaction_row else None
 
 
 class AdminPaymentDetailSerializer(AdminPaymentSerializer):
@@ -232,6 +368,22 @@ class ReviewResolveSerializer(serializers.Serializer):
     """Input for closing a manual review: just the written outcome."""
 
     note = serializers.CharField(max_length=500, allow_blank=False, trim_whitespace=True)
+
+
+class ReconciliationOverviewSerializer(serializers.Serializer):
+    """The admin reconciliation panel's numbers: how many payments are
+    waiting on a person, split by whether money was received and by
+    phase, how many failed verification, when a check last ran, and the
+    latest findings. Every figure is counted by the backend."""
+
+    needs_review = serializers.IntegerField()
+    needs_review_settled = serializers.IntegerField()
+    needs_review_unsettled = serializers.IntegerField()
+    needs_review_advance = serializers.IntegerField()
+    needs_review_final = serializers.IntegerField()
+    verification_failed = serializers.IntegerField()
+    last_checked_at = serializers.DateTimeField(allow_null=True)
+    recent_findings = PaymentEventSerializer(many=True)
 
 
 class WebhookEventSerializer(serializers.ModelSerializer):

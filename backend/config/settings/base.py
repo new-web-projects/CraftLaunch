@@ -179,6 +179,10 @@ REST_FRAMEWORK = {
         "login": "5/min",
         "password_reset": "3/hour",
         "payment_action": "20/min",
+        # "Check my payment again" — asks Razorpay on the customer's
+        # behalf, and the page polls it while a payment is pending; see
+        # apps.payments.views.PaymentRefreshThrottle.
+        "payment_refresh": "20/min",
         # Razorpay's server-to-server webhook, keyed by caller address.
         # Its own scope (not the 100/hour anonymous default) because real
         # payment events must not be refused on a busy day; see

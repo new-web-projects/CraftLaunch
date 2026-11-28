@@ -9,17 +9,24 @@ import { RequireAuth } from "@/components/auth/require-auth";
 import { RequireRole } from "@/components/auth/require-role";
 import { ErrorState, LoadingState } from "@/components/shared/states";
 import { Button } from "@/components/ui/button";
+import { useAuth } from "@/contexts/auth-context";
 import { bookingsApi } from "@/lib/bookings-api";
 import { paymentsApi } from "@/lib/payments-api";
+import { usePaymentPolling } from "@/lib/use-payment-polling";
 import { ApiError } from "@/types/auth";
 import type { BookingDetail } from "@/types/bookings";
 import type { ProjectPaymentSummary } from "@/types/payments";
 import { PaymentSummaryCard } from "@/components/payments/payment-summary-card";
 import { PaymentPhaseSection } from "@/components/payments/payment-phase-section";
+import { isPendingState } from "@/components/payments/payment-state-badge";
 
 function PaymentPageContent() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const { user } = useAuth();
+  // Only the customer can ask the backend to check with Razorpay (the
+  // refresh endpoint is theirs); an admin looking at the page reads.
+  const isCustomer = user?.role === "CUSTOMER";
 
   const [booking, setBooking] = useState<BookingDetail | null>(null);
   const [summary, setSummary] = useState<ProjectPaymentSummary | null>(null);
@@ -72,11 +79,43 @@ function PaymentPageContent() {
     paymentsApi.getSummary(params.id).then(setSummary).catch(() => undefined);
   }, [params.id]);
 
-  if (error) return <main className="mx-auto max-w-3xl px-6 py-12"><ErrorState message={error} onRetry={retry} /></main>;
-  if (!booking || !summary) return <main className="mx-auto max-w-3xl px-6 py-12"><LoadingState label="Loading payment details…" /></main>;
+  // The secure refresh: the backend asks Razorpay what became of this
+  // project's payments, applies the answer through the one state machine
+  // the webhook also uses, and sends back the summary as the books now
+  // stand — which is what the page then shows. Nothing here reports a
+  // payment's outcome; the page only ever asks.
+  const refreshFromGateway = useCallback(async () => {
+    const { summary: fresh, result } = await paymentsApi.refreshBooking(params.id);
+    setSummary(fresh);
+    return result;
+  }, [params.id]);
+
+  // While a payment is processing or being verified, keep asking (a
+  // bounded number of times) instead of leaving the customer to wonder —
+  // or to pay again. After that the "Check Status" buttons are still
+  // there, and the backend's webhook settles the payment either way.
+  usePaymentPolling({
+    active: isCustomer && (isPendingState(summary?.advance_state) || isPendingState(summary?.final_state)),
+    refresh: refreshFromGateway,
+  });
+
+  if (error) {
+    return (
+      <main className="mx-auto w-full max-w-3xl px-4 py-12 sm:px-6">
+        <ErrorState message={error} onRetry={retry} />
+      </main>
+    );
+  }
+  if (!booking || !summary) {
+    return (
+      <main className="mx-auto w-full max-w-3xl px-4 py-12 sm:px-6">
+        <LoadingState label="Loading payment details…" />
+      </main>
+    );
+  }
 
   return (
-    <main className="mx-auto max-w-3xl space-y-6 px-6 py-12">
+    <main className="mx-auto w-full max-w-3xl space-y-6 px-4 py-12 sm:px-6">
       <div>
         <Button variant="ghost" size="sm" asChild className="mb-2 -ml-2">
           <Link href={`/bookings/${booking.id}`}>
@@ -84,12 +123,12 @@ function PaymentPageContent() {
           </Link>
         </Button>
         <h1 className="text-2xl font-semibold tracking-tight text-foreground">Payments</h1>
-        <p className="text-muted-foreground">{booking.website_name}</p>
+        <p className="break-words text-muted-foreground">{booking.website_name}</p>
       </div>
 
       <PaymentSummaryCard summary={summary} />
 
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <PaymentPhaseSection
           bookingId={booking.id}
           phase="ADVANCE_PAYMENT"
@@ -99,7 +138,10 @@ function PaymentPageContent() {
           canPay={summary.advance_can_pay}
           blockedReason={summary.advance_blocked_reason}
           websiteName={booking.website_name}
-          onCaptured={refetchSummary}
+          state={summary.advance_state}
+          stateLabel={summary.advance_state_display}
+          onChanged={refetchSummary}
+          onRefresh={isCustomer ? refreshFromGateway : undefined}
         />
         <PaymentPhaseSection
           bookingId={booking.id}
@@ -110,7 +152,10 @@ function PaymentPageContent() {
           canPay={summary.final_can_pay}
           blockedReason={summary.final_blocked_reason}
           websiteName={booking.website_name}
-          onCaptured={refetchSummary}
+          state={summary.final_state}
+          stateLabel={summary.final_state_display}
+          onChanged={refetchSummary}
+          onRefresh={isCustomer ? refreshFromGateway : undefined}
         />
       </div>
     </main>

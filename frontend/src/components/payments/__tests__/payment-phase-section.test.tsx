@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { customerPayment } from "@/test/payment-fixtures";
 import type { Payment, PaymentOrderResponse, PaymentStatus } from "@/types/payments";
 
 // --- module mocks -------------------------------------------------------
@@ -45,26 +46,12 @@ const CHECKOUT_RESULT = {
   razorpay_signature: "sig",
 };
 
-/** Statuses the *backend* reports as `is_paid` — fixture data only. The
- * component under test never looks at the status to decide that. */
-const PAID_BY_THE_BACKEND = new Set<PaymentStatus>(["CAPTURED", "PARTIALLY_REFUNDED"]);
-
+/** A payment as the backend describes it. The shared fixture fills in what
+ * the backend would send along with the status — `is_paid` and the
+ * `display_state` — as fixture data only: the component under test never
+ * works either out from the status. */
 function payment(status: PaymentStatus, extra: Partial<Payment> = {}): Payment {
-  return {
-    id: "pay-1",
-    phase: "ADVANCE_PAYMENT",
-    phase_display: "Advance Payment",
-    amount: "500.00",
-    currency: "INR",
-    status,
-    status_display: status.replace(/_/g, " ").toLowerCase(),
-    is_paid: PAID_BY_THE_BACKEND.has(status),
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-    captured_at: PAID_BY_THE_BACKEND.has(status) ? "2026-01-02T00:00:00Z" : null,
-    failure_reason: "",
-    ...extra,
-  };
+  return customerPayment(status, extra);
 }
 
 /** The options the section handed to openRazorpayCheckout — lets a test
@@ -104,7 +91,7 @@ function deferred<T>() {
 }
 
 function renderSection(props: Partial<React.ComponentProps<typeof PaymentPhaseSection>> = {}) {
-  const onCaptured = vi.fn();
+  const onChanged = vi.fn();
   render(
     <PaymentPhaseSection
       bookingId="booking-1"
@@ -115,11 +102,11 @@ function renderSection(props: Partial<React.ComponentProps<typeof PaymentPhaseSe
       canPay
       blockedReason={null}
       websiteName="Acme Site"
-      onCaptured={onCaptured}
+      onChanged={onChanged}
       {...props}
     />
   );
-  return { onCaptured };
+  return { onChanged };
 }
 
 beforeEach(() => {
@@ -166,7 +153,7 @@ describe("PaymentPhaseSection — what is offered", () => {
     api.getAdvanceStatus.mockResolvedValue(payment("PARTIALLY_REFUNDED"));
     renderSection({ canPay: false, blockedReason: "The Advance Payment has already been completed." });
     expect(await screen.findByText(/Payment received/)).toBeInTheDocument();
-    expect(screen.getByText("partially refunded")).toBeInTheDocument();
+    expect(screen.getByText("Paid")).toHaveAttribute("data-state", "PAID");
     expect(screen.queryByRole("button", { name: /pay now|try again/i })).not.toBeInTheDocument();
   });
 
@@ -190,7 +177,9 @@ describe("PaymentPhaseSection — what is offered", () => {
   });
 
   it("does not call a payment received just because its status says CAPTURED, if the backend says it isn't paid", async () => {
-    api.getAdvanceStatus.mockResolvedValue(payment("CAPTURED", { is_paid: false }));
+    api.getAdvanceStatus.mockResolvedValue(
+      payment("CAPTURED", { is_paid: false, display_state: "DUE", display_state_display: "Due" })
+    );
     renderSection({ canPay: false, blockedReason: "Not available yet." });
     expect(await screen.findByText("Not available yet.")).toBeInTheDocument();
     expect(screen.queryByText(/Payment received/)).not.toBeInTheDocument();
@@ -284,14 +273,14 @@ describe("PaymentPhaseSection — after checkout", () => {
 
   it("verifies on the backend, then shows the captured state and tells the page", async () => {
     api.verifyAdvancePayment.mockResolvedValue(payment("CAPTURED"));
-    const { onCaptured } = renderSection();
+    const { onChanged } = renderSection();
     await openCheckout();
 
     await fireSuccess();
 
     expect(api.verifyAdvancePayment).toHaveBeenCalledWith("booking-1", CHECKOUT_RESULT);
     expect(await screen.findByText(/Payment received/)).toBeInTheDocument();
-    expect(onCaptured).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
   it("shows 'Confirming payment…' while verifying, with the button disabled", async () => {
@@ -309,23 +298,25 @@ describe("PaymentPhaseSection — after checkout", () => {
 
   it("never says the payment failed when verification can't be completed — it points to Check Status", async () => {
     api.verifyAdvancePayment.mockRejectedValue(new Error("Network error"));
-    api.getAdvanceStatus.mockResolvedValue(payment("PENDING"));
-    const { onCaptured } = renderSection();
+    const { onChanged } = renderSection();
     await openCheckout();
+    // Starting the payment created its record, which the backend now
+    // reports as still processing.
+    api.getAdvanceStatus.mockResolvedValue(payment("PENDING"));
 
     await fireSuccess();
 
     expect(await screen.findByText(/couldn.t confirm your payment right away/i)).toBeInTheDocument();
     expect(screen.queryByText(/payment failed/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /check status/i })).toBeEnabled();
-    expect(onCaptured).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
   });
 
   it("Check Status asks the backend and, if it was in fact captured, shows it and tells the page", async () => {
     api.verifyAdvancePayment.mockRejectedValue(new Error("Network error"));
-    api.getAdvanceStatus.mockResolvedValue(payment("PENDING"));
-    const { onCaptured } = renderSection();
+    const { onChanged } = renderSection();
     await openCheckout();
+    api.getAdvanceStatus.mockResolvedValue(payment("PENDING"));
     await fireSuccess();
     await screen.findByText(/couldn.t confirm/i);
 
@@ -333,7 +324,7 @@ describe("PaymentPhaseSection — after checkout", () => {
     await userEvent.click(screen.getByRole("button", { name: /check status/i }));
 
     expect(await screen.findByText(/Payment received/)).toBeInTheDocument();
-    expect(onCaptured).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
   it("says closing checkout isn't a failure and keeps both Try again and Check Status available", async () => {

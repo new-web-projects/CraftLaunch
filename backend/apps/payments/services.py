@@ -15,13 +15,27 @@ Layout:
                              PaymentEvent, mirroring
                              apps.bookings.services.NotificationService.
   PaymentCalculationService  The one source of truth for every money
-                             number this app shows anyone.
+                             number this app shows anyone — including
+                             the 50/50 split, which is cut once, when a
+                             project's terms are snapshotted.
   PaymentOrderService        Order creation: ownership, project-state,
                              phase, and duplicate-order checks, then
                              the actual Razorpay API call.
+  PaymentSettlementService   The one write path for "Razorpay says this
+                             payment was authorized / captured /
+                             failed" — checkout verification, the
+                             webhook and the status refresh all end
+                             here, so they cannot disagree.
+  PaymentFinalizationService What a settled payment means for the
+                             project (final payment eligible, fully
+                             paid) — after the money is committed.
+  ProjectCompletionService   Moves a delivered, fully paid project to
+                             COMPLETED through the Part 5 state machine.
   PaymentVerificationService Server-side signature + Razorpay-API
                              cross-check verification of a checkout
                              result. Never trusts the frontend.
+  PaymentRefreshService      "Ask Razorpay what really happened" — the
+                             customer's way back after a closed tab.
   WebhookService             Signature verification + idempotency +
                              event routing for the Razorpay webhook.
   ReconciliationService      Compares internal vs. Razorpay state —
@@ -47,6 +61,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -55,11 +70,12 @@ import razorpay.errors
 import requests
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Sum
+from django.db.models import Max, Sum
 from django.utils import timezone
 
+from apps.bookings import lifecycle as booking_lifecycle
 from apps.configuration.models import SUPPORTED_CURRENCIES
-from apps.configuration.services import get_payment_configuration, get_pricing_currency
+from apps.configuration.services import get_feature_flags, get_payment_configuration, get_pricing_currency
 
 from . import lifecycle
 from .models import (
@@ -81,6 +97,12 @@ logger = logging.getLogger(__name__)
 # PINs.
 _SAFE_PAYMENT_FIELDS = ("method", "bank", "wallet", "vpa", "card_id", "email", "contact")
 
+# The same idea for a *failed* attempt: Razorpay's own error fields,
+# which describe what the bank or the customer did ("declined",
+# "cancelled at the payment page"), never what the customer typed. Kept
+# on the PaymentTransaction so a failed attempt is preserved, not just
+# summarised on the Payment.
+_SAFE_FAILURE_FIELDS = ("error_code", "error_description", "error_source", "error_step", "error_reason")
 # Everything that means "Razorpay could not be reached or answered with
 # an error" — the SDK's own error types, plus the transport-level
 # errors (timeouts, DNS failures, dropped connections) that
@@ -172,14 +194,47 @@ class PaymentEventService:
         )
 
 
-def _flag_reconciliation_issue(payment: Payment, description: str, *, actor=None, metadata: dict | None = None) -> None:
+# The finding codes the reconciliation check reports (and that
+# _flag_reconciliation_issue records in the event's metadata). The admin
+# panel names each one; the sentence that goes with it carries the details.
+FINDING_INTERNAL_PAID_RAZORPAY_DIFFERS = "internal_paid_razorpay_differs"
+FINDING_RAZORPAY_CAPTURED_INTERNAL_PENDING = "razorpay_captured_internal_pending"
+FINDING_AMOUNT_MISMATCH = "amount_mismatch"
+FINDING_CURRENCY_MISMATCH = "currency_mismatch"
+FINDING_MISSING_INTERNAL_TRANSACTION = "missing_internal_transaction"
+FINDING_DUPLICATE_TRANSACTION = "duplicate_transaction"
+
+# A mismatch that has its own entry in the payment-event ledger, in
+# addition to the generic "flagged for review" entry every finding gets.
+_SPECIFIC_MISMATCH_EVENTS = {
+    FINDING_AMOUNT_MISMATCH: PaymentEvent.EventType.AMOUNT_MISMATCH,
+    FINDING_CURRENCY_MISMATCH: PaymentEvent.EventType.CURRENCY_MISMATCH,
+}
+
+
+def _flag_reconciliation_issue(
+    payment: Payment, description: str, *, actor=None, metadata: dict | None = None, finding: str | None = None
+) -> None:
     """The one way this module reports "the books and Razorpay disagree
     and code must not resolve it": a RECONCILIATION_MISMATCH event
     saying what happened, plus the payment's needs_review marker so it
     shows up for an admin. Both happen together or not at all — an
     event with no flag is easy to miss, a flag with no event has no
     explanation. Nothing about the payment's status or amounts is
-    touched; the history stays as it is."""
+    touched; the history stays as it is.
+
+    `finding` (one of the FINDING_* codes) says what kind of
+    disagreement it is. It is kept in the event's metadata, and an
+    amount or currency mismatch additionally gets its own ledger entry
+    — "what was wrong" next to "it was flagged"."""
+    metadata = dict(metadata or {})
+    if finding:
+        metadata["finding"] = finding
+        specific = _SPECIFIC_MISMATCH_EVENTS.get(finding)
+        if specific:
+            PaymentEventService.log(
+                payment=payment, event_type=specific, actor=actor, description=description, metadata=metadata
+            )
     PaymentEventService.log(
         payment=payment, event_type=PaymentEvent.EventType.RECONCILIATION_MISMATCH, actor=actor,
         description=description, metadata=metadata,
@@ -219,6 +274,7 @@ def _flag_duplicate_capture(payment: Payment, razorpay_payment_id: str, *, actor
             ),
             actor=actor,
             metadata={"razorpay_payment_id": razorpay_payment_id},
+            finding=FINDING_DUPLICATE_TRANSACTION,
         )
     return duplicate
 
@@ -237,12 +293,63 @@ def _transition(payment: Payment, new_status: str) -> None:
     payment.save(update_fields=["status", "updated_at"])
 
 
+def _lock_payment_and_order(payment_order_id) -> tuple[Payment, PaymentOrder]:
+    """Locks an order and the Payment it belongs to, in the one order
+    every writer in this module takes them — the Payment first, then the
+    order. Two code paths locking the same pair in opposite orders is the
+    classic way for two near-simultaneous requests (a checkout
+    verification and a webhook, say) to wait on each other forever on
+    PostgreSQL, so there is exactly one way to do it. Two plain
+    statements rather than one joined one, so only the rows that are
+    meant to be locked are. Must be called inside transaction.atomic()."""
+    payment_id = PaymentOrder.objects.filter(pk=payment_order_id).values_list("payment_id", flat=True).first()
+    if payment_id is None:
+        raise PaymentOrder.DoesNotExist(f"No payment order {payment_order_id}.")
+    payment = Payment.objects.select_for_update().get(pk=payment_id)
+    order = PaymentOrder.objects.select_for_update().get(pk=payment_order_id)
+    order.payment = payment  # the locked copy — no second, stale read through the relation
+    return payment, order
+
+
+@dataclass(frozen=True)
+class ProjectTerms:
+    """A project's agreed money terms: what its snapshot froze, or — for
+    a project that hasn't become financially active yet — what the
+    snapshot *will* hold, worked out by the same function."""
+
+    total: Decimal
+    currency: str
+    advance_amount: Decimal
+    final_amount: Decimal
+    advance_percent: int
+    has_snapshot: bool
+
+
 class PaymentCalculationService:
     """The one source of truth for every money number this app shows
     anyone — the spec is explicit that duplicating this math in a
-    view, a serializer, or a React component is not allowed."""
+    view, a serializer, or a React component is not allowed.
 
+    The 50/50 split is worked out in exactly one place:
+    `split_terms`, which both the snapshot (when the terms are frozen)
+    and the preview (before they are) call. Everything after that reads
+    the frozen terms — the advance amount, the final amount and the
+    split itself are properties of the project, not of the catalog."""
+
+    # The platform's default split — the advance share, in whole percent.
+    # There is no administrator-configurable split in this codebase
+    # (PaymentConfiguration holds keys and the enabled flag, nothing
+    # about shares), so this stays the one default; a project's own
+    # share lives on its snapshot (ProjectPriceSnapshot.advance_percent),
+    # which is where a configurable split would write it.
     ADVANCE_PERCENT = Decimal("50")
+
+    @staticmethod
+    def split_terms(price: Decimal, *, advance_percent: Decimal | None = None) -> tuple[Decimal, Decimal, int]:
+        """(advance_amount, final_amount, advance_percent) for a price."""
+        percent = PaymentCalculationService.ADVANCE_PERCENT if advance_percent is None else Decimal(advance_percent)
+        advance, final = split_advance_and_final(Decimal(price), advance_percent=percent)
+        return advance, final, int(percent)
 
     @staticmethod
     @transaction.atomic
@@ -254,6 +361,11 @@ class PaymentCalculationService:
         get-then-create, since ProjectPriceSnapshot doesn't need its
         own get_or_create race protection beyond the OneToOne
         constraint already guaranteeing at most one row).
+
+        The snapshot holds the whole of the project's agreed terms: the
+        price and currency, the advance and final amounts, the split
+        they were cut by, the package it came from and the booking it
+        belongs to. It is written once and never changed.
 
         The OneToOne constraint guarantees *integrity*, not that two
         near-simultaneous first requests both get a friendly outcome:
@@ -281,15 +393,140 @@ class PaymentCalculationService:
         # must not be frozen into one — it would leave the booking
         # unpayable even after the package price is corrected. Both
         # halves of the split have to clear Razorpay's minimum.
-        price = booking.package.starting_price
-        for part in split_advance_and_final(price, advance_percent=PaymentCalculationService.ADVANCE_PERCENT):
+        package = booking.package
+        price = package.starting_price
+        advance_amount, final_amount, advance_percent = PaymentCalculationService.split_terms(price)
+        for part in (advance_amount, final_amount):
             PaymentCalculationService.validate_payable_amount(part)
 
         try:
             with transaction.atomic():
-                return ProjectPriceSnapshot.objects.create(booking=booking, agreed_price=price, currency=currency)
+                return ProjectPriceSnapshot.objects.create(
+                    booking=booking,
+                    agreed_price=price,
+                    currency=currency,
+                    advance_percent=advance_percent,
+                    advance_amount=advance_amount,
+                    final_amount=final_amount,
+                    package=package,
+                    package_name=_fit(ProjectPriceSnapshot, "package_name", package.name),
+                )
         except IntegrityError:
             return ProjectPriceSnapshot.objects.get(booking=booking)
+
+    @staticmethod
+    def terms_from_snapshot(snapshot: ProjectPriceSnapshot) -> ProjectTerms:
+        return ProjectTerms(
+            total=snapshot.agreed_price, currency=snapshot.currency, advance_amount=snapshot.advance_amount,
+            final_amount=snapshot.final_amount, advance_percent=snapshot.advance_percent, has_snapshot=True,
+        )
+
+    @staticmethod
+    def get_terms(booking) -> ProjectTerms:
+        """The project's agreed terms: the frozen snapshot's, or the
+        preview of what it will freeze. Never from the catalog once a
+        snapshot exists."""
+        try:
+            snapshot = booking.price_snapshot
+        except ProjectPriceSnapshot.DoesNotExist:
+            snapshot = None
+        if snapshot is not None:
+            return PaymentCalculationService.terms_from_snapshot(snapshot)
+        total = booking.package.starting_price
+        advance_amount, final_amount, advance_percent = PaymentCalculationService.split_terms(total)
+        # Before a snapshot exists, show the currency one *will* be
+        # created in (get_or_create_snapshot reads this same setting) —
+        # not a hardcoded "INR" that would disagree with the real
+        # snapshot the moment the admin has configured anything else.
+        return ProjectTerms(
+            total=total, currency=get_pricing_currency(), advance_amount=advance_amount,
+            final_amount=final_amount, advance_percent=advance_percent, has_snapshot=False,
+        )
+
+    @staticmethod
+    def verified_paid_amount(booking) -> Decimal:
+        """What this project has verifiably paid: the sum of its settled
+        payments (captured by Razorpay and confirmed by this backend).
+        Nothing else counts — not an order that exists, not an attempt,
+        not a checkout that reported success. The amount on a settled
+        Payment is the amount Razorpay was verified to have captured: a
+        payment whose captured amount differed is never settled."""
+        total = Payment.objects.filter(booking=booking, status__in=Payment.SETTLED_STATUSES).aggregate(
+            total=Sum("amount")
+        )["total"]
+        return round_money(total or Decimal("0.00"))
+
+    @staticmethod
+    def remaining_balance(booking, terms: ProjectTerms | None = None) -> Decimal:
+        """Agreed price minus the verified amount already paid — never
+        below zero. The final payment's order is for exactly this."""
+        terms = terms or PaymentCalculationService.get_terms(booking)
+        paid = PaymentCalculationService.verified_paid_amount(booking)
+        return max(Decimal("0.00"), round_money(terms.total - paid))
+
+    @staticmethod
+    def amount_for_phase(booking, phase: str, terms: ProjectTerms | None = None) -> Decimal:
+        """What an order for `phase` is for. The advance is the snapshot's
+        advance amount; the final is *the remaining balance* (agreed
+        price minus what has been verified as paid), which is the
+        snapshot's final amount whenever the advance was paid in full —
+        and never a number the browser supplied."""
+        terms = terms or PaymentCalculationService.get_terms(booking)
+        if phase == Payment.Phase.ADVANCE_PAYMENT:
+            return terms.advance_amount
+        return PaymentCalculationService.remaining_balance(booking, terms)
+
+    @staticmethod
+    def amount_refunded(booking) -> Decimal:
+        from .models import Refund
+
+        total = Refund.objects.filter(
+            payment_transaction__payment_order__payment__booking=booking, status=Refund.Status.PROCESSED
+        ).aggregate(total=Sum("amount"))["total"]
+        return round_money(total or Decimal("0.00"))
+
+    @staticmethod
+    def overpaid_amount(booking) -> Decimal:
+        """Money Razorpay captured for this project beyond what its
+        payments are for — a second capture against an already-paid
+        phase. Always the customer's money to be looked at (the payment
+        is flagged for review when it is detected); the app never
+        absorbs it silently and never refunds it by itself."""
+        captured = (
+            PaymentTransaction.objects.filter(
+                payment_order__payment__booking=booking, status=PaymentTransaction.Status.CAPTURED
+            )
+            .values("payment_order__payment_id", "payment_order__payment__amount")
+            .annotate(total=Sum("payment_order__amount"))
+        )
+        extra = Decimal("0.00")
+        for row in captured:
+            surplus = row["total"] - row["payment_order__payment__amount"]
+            if surplus > 0:
+                extra += surplus
+        return round_money(extra)
+
+    @staticmethod
+    def is_fully_paid(booking) -> bool:
+        """Both phases settled and the whole agreed price accounted for —
+        verified money, never a checkout's say-so."""
+        settled = set(
+            Payment.objects.filter(booking=booking, status__in=Payment.SETTLED_STATUSES).values_list("phase", flat=True)
+        )
+        if settled != {Payment.Phase.ADVANCE_PAYMENT, Payment.Phase.FINAL_PAYMENT}:
+            return False
+        return PaymentCalculationService.remaining_balance(booking) == 0
+
+    @staticmethod
+    def is_work_eligible(booking) -> bool:
+        """May the developer start work? When payments are switched on,
+        only a settled advance makes the project eligible; with payments
+        off nothing gates it (Parts 1–5 behave exactly as they did). The
+        one definition: the developer's start action and the payment
+        summary both ask here."""
+        if not get_feature_flags().payments_enabled:
+            return True
+        return PaymentCalculationService.is_advance_captured(booking)
 
     @staticmethod
     def validate_payable_amount(amount: Decimal) -> None:
@@ -317,34 +554,22 @@ class PaymentCalculationService:
         pay, so for anyone else (an admin looking at the project) the
         phases come back not payable, with the reason — the page must
         never offer a Pay button the backend would refuse."""
-        try:
-            snapshot = booking.price_snapshot
-        except ProjectPriceSnapshot.DoesNotExist:
-            snapshot = None
-
-        total = snapshot.agreed_price if snapshot else booking.package.starting_price
-        # Before a snapshot exists, show the currency one *will* be
-        # created in (get_or_create_snapshot reads this same setting) —
-        # not a hardcoded "INR" that would disagree with the real
-        # snapshot the moment the admin has configured anything else.
-        currency = snapshot.currency if snapshot else get_pricing_currency()
-        advance_amount, final_amount = split_advance_and_final(total, advance_percent=PaymentCalculationService.ADVANCE_PERCENT)
+        terms = PaymentCalculationService.get_terms(booking)
+        total = terms.total
+        currency = terms.currency
         # The split's own percentages, so the page labels its two phases
-        # from the same constant that produced the amounts instead of
-        # carrying a "50%" of its own.
-        advance_percent = int(PaymentCalculationService.ADVANCE_PERCENT)
+        # from the figures that produced the amounts instead of carrying
+        # a "50%" of its own.
+        advance_percent = terms.advance_percent
 
-        advance_payment = Payment.objects.filter(booking=booking, phase=Payment.Phase.ADVANCE_PAYMENT).first()
-        final_payment = Payment.objects.filter(booking=booking, phase=Payment.Phase.FINAL_PAYMENT).first()
+        payments = {p.phase: p for p in Payment.objects.filter(booking=booking)}
+        advance_payment = payments.get(Payment.Phase.ADVANCE_PAYMENT)
+        final_payment = payments.get(Payment.Phase.FINAL_PAYMENT)
         is_advance_settled = bool(advance_payment and advance_payment.is_settled)
         is_final_settled = bool(final_payment and final_payment.is_settled)
 
-        amount_paid = Decimal("0.00")
-        if is_advance_settled:
-            amount_paid += advance_payment.amount
-        if is_final_settled:
-            amount_paid += final_payment.amount
-        amount_paid = round_money(amount_paid)
+        amount_paid = PaymentCalculationService.verified_paid_amount(booking)
+        amount_due = max(Decimal("0.00"), round_money(total - amount_paid))
 
         # Where the customer is in the two-stage flow, from the same
         # settled flags the lifecycle gates use: the advance until it is
@@ -358,33 +583,64 @@ class PaymentCalculationService:
         percent_paid = (
             int((amount_paid * 100 / total).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) if total > 0 else 0
         )
+        is_fully_paid = is_advance_settled and is_final_settled and amount_due == 0
 
         # Whether each phase can be paid *right now*, and if not why —
         # computed by the same rules create_order enforces
         # (PaymentOrderService.blocked_reason), so the payment page
         # renders this instead of keeping its own copy of the eligible
-        # booking statuses.
+        # booking statuses. The final phase's amount is the remaining
+        # balance, exactly what its order would be for.
         gateway_ready = RazorpayClientFactory.is_ready()
+        final_due = PaymentCalculationService.amount_for_phase(booking, Payment.Phase.FINAL_PAYMENT, terms)
         advance_can_pay, advance_blocked_reason = PaymentOrderService.payability(
             booking, Payment.Phase.ADVANCE_PAYMENT, payment=advance_payment, gateway_ready=gateway_ready,
-            viewer=viewer, amount=advance_amount, currency=currency,
+            viewer=viewer, amount=terms.advance_amount, currency=currency,
         )
         final_can_pay, final_blocked_reason = PaymentOrderService.payability(
             booking, Payment.Phase.FINAL_PAYMENT, payment=final_payment, gateway_ready=gateway_ready,
-            viewer=viewer, amount=final_amount, currency=currency,
+            viewer=viewer, amount=final_due, currency=currency,
         )
 
+        # What the customer is shown for each phase: the backend's own
+        # decision (lifecycle.display_state), made from the payment's
+        # status — or, before there is a payment, from whether the
+        # project has reached the point where the phase can be paid.
+        advance_is_due = PaymentOrderService.blocked_reason(booking, Payment.Phase.ADVANCE_PAYMENT) is None
+        final_is_due = PaymentOrderService.blocked_reason(booking, Payment.Phase.FINAL_PAYMENT) is None
+        advance_state = lifecycle.display_state(
+            advance_payment.status if advance_payment else None,
+            needs_review=bool(advance_payment and advance_payment.needs_review), is_due=advance_is_due,
+        )
+        final_state = lifecycle.display_state(
+            final_payment.status if final_payment else None,
+            needs_review=bool(final_payment and final_payment.needs_review), is_due=final_is_due,
+        )
+
+        # The one-line answer to "where is this project's money?".
+        if is_fully_paid:
+            project_payment_status = lifecycle.FULLY_PAID
+        elif is_advance_settled and final_is_due:
+            project_payment_status = lifecycle.FINAL_PENDING
+        elif is_advance_settled:
+            project_payment_status = lifecycle.ADVANCE_PAID
+        else:
+            project_payment_status = lifecycle.ADVANCE_PENDING
+
+        status_code = booking.status.code
         return {
             "booking_id": booking.id,
-            "has_snapshot": snapshot is not None,
+            "has_snapshot": terms.has_snapshot,
             "total_amount": total,
             "currency": currency,
-            "advance_amount": advance_amount,
-            "final_amount": final_amount,
+            "advance_amount": terms.advance_amount,
+            "final_amount": terms.final_amount,
             "advance_percent": advance_percent,
             "final_percent": 100 - advance_percent,
             "amount_paid": amount_paid,
-            "amount_due": round_money(total - amount_paid),
+            "amount_due": amount_due,
+            "overpaid_amount": PaymentCalculationService.overpaid_amount(booking),
+            "amount_refunded": PaymentCalculationService.amount_refunded(booking),
             "percent_paid": percent_paid,
             "current_phase": current_phase,
             "current_phase_display": (
@@ -396,6 +652,20 @@ class PaymentCalculationService:
             "final_payment_status": final_payment.status if final_payment else None,
             "is_advance_captured": is_advance_settled,
             "is_final_captured": is_final_settled,
+            "is_fully_paid": is_fully_paid,
+            "advance_state": advance_state,
+            "advance_state_display": lifecycle.DISPLAY_STATE_LABELS[advance_state],
+            "final_state": final_state,
+            "final_state_display": lifecycle.DISPLAY_STATE_LABELS[final_state],
+            "project_payment_status": project_payment_status,
+            "project_payment_status_display": lifecycle.PROJECT_PAYMENT_STATUS_LABELS[project_payment_status],
+            "needs_review": any(p.needs_review for p in payments.values()),
+            "work_eligible": PaymentCalculationService.is_work_eligible(booking),
+            # Paid ahead of the delivery: the project completes by itself
+            # the moment it is delivered (ProjectCompletionService), so
+            # there is nothing further for the customer to do.
+            "completes_on_delivery": is_final_settled and status_code not in booking_lifecycle.TERMINAL_STATUSES
+            and status_code != "delivered",
             "gateway_enabled": gateway_ready,
             "advance_can_pay": advance_can_pay,
             "advance_blocked_reason": advance_blocked_reason,
@@ -456,6 +726,11 @@ class PaymentOrderService:
         an earlier version did, and a hardcoded array in a React page
         silently drifts the moment this set changes."""
         status_code = booking.status.code
+        if status_code == "completed":
+            # "Paying a completed project again" is one of the things the
+            # backend refuses outright — whatever the phase, whatever the
+            # payment rows say.
+            return "This project is already completed, so nothing further is due."
         if phase == Payment.Phase.ADVANCE_PAYMENT:
             if status_code not in PaymentOrderService.ADVANCE_ELIGIBLE_STATUSES:
                 return "This project is not yet eligible for the advance payment."
@@ -481,6 +756,14 @@ class PaymentOrderService:
             return f"The {phase} has already been completed."
         if payment.status == Payment.Status.REFUNDED:
             return f"The {phase} was refunded. Please contact support if you need to pay again."
+        if payment.needs_review:
+            # The books and Razorpay disagree about this payment and an
+            # admin has yet to look: starting another order now is how a
+            # customer ends up charged twice for one thing.
+            return (
+                f"The {phase} is being reviewed by our team, so a new payment can't be started right now. "
+                "If you were charged, please contact support."
+            )
         if payment.status == Payment.Status.AUTHORIZED:
             # The gateway holds an authorized payment for this order and
             # is about to capture it. Opening checkout again could take
@@ -573,15 +856,35 @@ class PaymentOrderService:
         client = RazorpayClientFactory.get_client()
 
         snapshot = PaymentCalculationService.get_or_create_snapshot(booking)
-        advance_amount, final_amount = split_advance_and_final(
-            snapshot.agreed_price, advance_percent=PaymentCalculationService.ADVANCE_PERCENT
-        )
-        amount = advance_amount if phase == Payment.Phase.ADVANCE_PAYMENT else final_amount
+        terms = PaymentCalculationService.terms_from_snapshot(snapshot)
+        # The advance is the snapshot's advance amount; the final is the
+        # remaining balance — agreed price minus what has been verified
+        # as paid. Both worked out here, from the backend's own records;
+        # the request carries no amount at all.
+        amount = PaymentCalculationService.amount_for_phase(booking, phase, terms)
+        if phase == Payment.Phase.FINAL_PAYMENT and amount <= 0:
+            raise ValidationError("There is no remaining balance to pay for this project.")
         # Before anything is claimed or sent: an amount Razorpay would
         # refuse (zero, or under its minimum order) must fail here with a
         # clear message, not as a gateway error that repeats on every
         # retry and flips the Payment to FAILED each time.
         PaymentCalculationService.validate_payable_amount(amount)
+
+        # Defensive: the amount a phase is for is fixed by the frozen
+        # terms, so a payment whose recorded amount differs from what
+        # they now say has been tampered with or corrupted. Refuse to
+        # open an order for it, and put it in front of an admin — this
+        # write is outside any transaction, so the flag survives the
+        # refusal.
+        recorded = Payment.objects.filter(booking=booking, phase=phase).first()
+        if recorded is not None and recorded.amount != amount and not recorded.is_settled:
+            _flag_reconciliation_issue(
+                recorded,
+                f"The amount on record for this payment ({recorded.amount}) does not match the amount the "
+                f"project's agreed terms call for ({amount}); no order was created.",
+                actor=customer, finding=FINDING_AMOUNT_MISMATCH,
+            )
+            raise ValidationError("This payment can't be started right now. Our team has been notified.")
 
         # Claim this Payment for order creation — committed as its own
         # short transaction, *before* the slow Razorpay API call below.
@@ -740,12 +1043,512 @@ class PaymentOrderService:
         return order
 
 
+# How each channel that can report a payment is named in the ledger.
+SOURCE_VERIFY = "verify"
+SOURCE_WEBHOOK = "webhook"
+SOURCE_REFRESH = "refresh"
+_SOURCE_LABELS = {
+    SOURCE_VERIFY: "checkout verification",
+    SOURCE_WEBHOOK: "webhook",
+    SOURCE_REFRESH: "status refresh",
+}
+
+# A PaymentTransaction only ever moves forward. Razorpay does not promise
+# the order its notifications arrive in (an "authorized" can be delivered
+# after the "captured" that followed it), and a late, lower-ranked
+# observation must never turn a captured payment back into an authorized
+# one.
+_TRANSACTION_RANK = {
+    PaymentTransaction.Status.FAILED: 0,
+    PaymentTransaction.Status.AUTHORIZED: 1,
+    PaymentTransaction.Status.CAPTURED: 2,
+    PaymentTransaction.Status.PARTIALLY_REFUNDED: 3,
+    PaymentTransaction.Status.REFUNDED: 4,
+}
+
+
+@dataclass(frozen=True)
+class SettlementResult:
+    """What recording one observation from the gateway did."""
+
+    payment: Payment
+    settled: bool  # the Payment is paid — by this observation or already
+    changed: bool = False  # this call moved the Payment's status
+    invalid_transition: bool = False  # the state machine refused the move (flagged for review)
+    duplicate_capture: bool = False  # a second capture for an already-paid phase (flagged for review)
+
+
+class PaymentSettlementService:
+    """The one write path for "Razorpay says this payment was authorized,
+    captured or failed".
+
+    A customer's checkout verification, Razorpay's webhook and the
+    customer's own "check my payment" refresh all learn the same fact
+    from the same place and at different times. Each does its own
+    checking first — a signature, a webhook signature, a direct lookup —
+    but once it has a validated observation it hands it here, and nothing
+    else in the app writes a Payment's status from gateway news. That is
+    what makes the three converge on one state machine instead of racing:
+    they take the same locks in the same order, apply the same rules, and
+    are each safe to run any number of times, in any order.
+
+    Everything that decides "what happens next" happens under the row
+    locks, on freshly read rows; what the settled payment *means* for the
+    project (completion, eligibility) is decided afterwards, by
+    PaymentFinalizationService, once the money itself is committed."""
+
+    @staticmethod
+    def _record_transaction(order: PaymentOrder, razorpay_payment_id: str, *, status: str, fields: dict, signature: str = ""):
+        """Records one gateway payment against its order, once.
+
+        Returns (transaction, created, previous_status). `transaction` is
+        None when that Razorpay payment is already on record against a
+        *different* order — it is never re-pointed. Must be called under
+        the locks _lock_payment_and_order takes."""
+        now = timezone.now()
+        txn = PaymentTransaction.objects.select_for_update().filter(razorpay_payment_id=razorpay_payment_id).first()
+        if txn is None:
+            txn = PaymentTransaction.objects.create(
+                payment_order=order,
+                razorpay_payment_id=razorpay_payment_id,
+                razorpay_signature=_fit(PaymentTransaction, "razorpay_signature", signature),
+                status=status,
+                method=_fit(PaymentTransaction, "method", fields.get("method")),
+                verified_at=None if status == PaymentTransaction.Status.FAILED else now,
+                captured_at=now if status == PaymentTransaction.Status.CAPTURED else None,
+                raw_response=fields,
+            )
+            return txn, True, None
+        if txn.payment_order_id != order.id:
+            return None, False, txn.status
+
+        previous = txn.status
+        changed = []
+        if _TRANSACTION_RANK[status] > _TRANSACTION_RANK.get(previous, 0):
+            txn.status = status
+            changed.append("status")
+            if status == PaymentTransaction.Status.CAPTURED and txn.captured_at is None:
+                txn.captured_at = now
+                changed.append("captured_at")
+        if signature and not txn.razorpay_signature:
+            txn.razorpay_signature = _fit(PaymentTransaction, "razorpay_signature", signature)
+            changed.append("razorpay_signature")
+        if txn.verified_at is None and status != PaymentTransaction.Status.FAILED:
+            txn.verified_at = now
+            changed.append("verified_at")
+        if not txn.raw_response and fields:
+            txn.raw_response = fields
+            changed.append("raw_response")
+        if changed:
+            txn.save(update_fields=[*changed, "updated_at"])
+        return txn, False, previous
+
+    @staticmethod
+    def record_payment(
+        payment_order_id,
+        *,
+        razorpay_payment_id: str,
+        razorpay_status: str,
+        safe_fields: dict,
+        source: str,
+        actor=None,
+        signature: str = "",
+    ) -> SettlementResult:
+        """Applies a *validated* "this Razorpay payment is authorized /
+        captured" observation — the caller has already checked that it
+        belongs to this order and that its amount and currency are the
+        ones the order was created for."""
+        is_captured = razorpay_status == "captured"
+        label = _SOURCE_LABELS[source]
+        metadata = {"razorpay_payment_id": razorpay_payment_id, "source": source}
+        txn_status = PaymentTransaction.Status.CAPTURED if is_captured else PaymentTransaction.Status.AUTHORIZED
+
+        with transaction.atomic():
+            payment, order = _lock_payment_and_order(payment_order_id)
+            txn, txn_created, previous = PaymentSettlementService._record_transaction(
+                order, razorpay_payment_id, status=txn_status, fields=safe_fields, signature=signature
+            )
+
+            if txn is None:
+                _flag_reconciliation_issue(
+                    payment,
+                    f"Razorpay payment {razorpay_payment_id} is already recorded against a different order; ignored.",
+                    actor=actor, metadata=metadata,
+                )
+                result = SettlementResult(payment, payment.is_settled, invalid_transition=True)
+            else:
+                if txn_created:
+                    PaymentEventService.log(
+                        payment=payment, event_type=PaymentEvent.EventType.PAYMENT_ATTEMPTED, actor=actor,
+                        description="A payment attempt was recorded.", metadata=metadata,
+                    )
+                newly_captured = is_captured and previous != PaymentTransaction.Status.CAPTURED
+
+                if payment.is_settled:
+                    # Already paid — most likely the other channel won the
+                    # race and landed first. Nothing left to do to the
+                    # Payment; the transaction above is still recorded,
+                    # which is what lets a second charge be seen at all.
+                    if source == SOURCE_VERIFY:
+                        PaymentEventService.log(
+                            payment=payment, event_type=PaymentEvent.EventType.VERIFIED, actor=actor,
+                            description="Payment was already captured (webhook likely arrived first).",
+                            metadata=metadata,
+                        )
+                    duplicate = False
+                    if newly_captured:
+                        duplicate = _flag_duplicate_capture(payment, razorpay_payment_id, actor=actor)
+                    result = SettlementResult(payment, True, duplicate_capture=duplicate)
+                else:
+                    new_status = Payment.Status.CAPTURED if is_captured else Payment.Status.AUTHORIZED
+                    if payment.status != new_status and not lifecycle.is_valid_transition(payment.status, new_status):
+                        _flag_reconciliation_issue(
+                            payment,
+                            f"{label.capitalize()} reported the payment as {razorpay_status}: attempted invalid "
+                            f"transition {payment.status} -> {new_status}; ignored.",
+                            actor=actor, metadata=metadata,
+                        )
+                        result = SettlementResult(payment, False, invalid_transition=True)
+                    else:
+                        # PAID is permanent. ATTEMPTED is an *active* status,
+                        # so it is only ever applied to an order that is
+                        # still active: a retired (CANCELLED / EXPIRED)
+                        # order that gets an authorization must not become
+                        # live again beside the newer order that replaced
+                        # it — the database allows one live order per
+                        # Payment.
+                        if is_captured:
+                            order.status = PaymentOrder.Status.PAID
+                            order.save(update_fields=["status", "updated_at"])
+                        elif order.status in PaymentOrder.ACTIVE_STATUSES and order.status != PaymentOrder.Status.ATTEMPTED:
+                            order.status = PaymentOrder.Status.ATTEMPTED
+                            order.save(update_fields=["status", "updated_at"])
+
+                        changed = payment.status != new_status
+                        payment.status = new_status
+                        # A success supersedes the explanation of an earlier
+                        # failed attempt — leaving it would show a customer
+                        # who has paid a reason they failed.
+                        payment.failure_code = ""
+                        payment.failure_reason = ""
+                        if is_captured:
+                            payment.captured_at = timezone.now()
+                        payment.save(update_fields=["status", "failure_code", "failure_reason", "captured_at", "updated_at"])
+
+                        if is_captured:
+                            PaymentEventService.log(
+                                payment=payment, event_type=PaymentEvent.EventType.CAPTURED, actor=actor,
+                                description=f"Payment captured via {label}.", metadata=metadata,
+                            )
+                            if source == SOURCE_VERIFY:
+                                PaymentEventService.log(
+                                    payment=payment, event_type=PaymentEvent.EventType.VERIFIED, actor=actor,
+                                    description="Payment verified — Razorpay status captured.", metadata=metadata,
+                                )
+                        else:
+                            PaymentEventService.log(
+                                payment=payment, event_type=PaymentEvent.EventType.PAYMENT_AUTHORIZED, actor=actor,
+                                description=f"Payment authorized via {label} — awaiting capture.", metadata=metadata,
+                            )
+                            if source == SOURCE_VERIFY:
+                                PaymentEventService.log(
+                                    payment=payment, event_type=PaymentEvent.EventType.VERIFICATION_ATTEMPTED,
+                                    actor=actor, description="Payment verified — Razorpay status authorized.",
+                                    metadata=metadata,
+                                )
+                            elif source == SOURCE_WEBHOOK:
+                                PaymentEventService.log(
+                                    payment=payment, event_type=PaymentEvent.EventType.VERIFIED, actor=actor,
+                                    description="Payment authorized via webhook.", metadata=metadata,
+                                )
+                        result = SettlementResult(payment, payment.is_settled, changed=changed)
+
+        # The money is committed. What it means for the project is worked
+        # out now, separately: a problem there must never undo, or hide,
+        # a payment that really happened.
+        PaymentFinalizationService.after_payment_change(payment.id)
+        return result
+
+    @staticmethod
+    def record_failure(
+        payment_order_id, *, razorpay_payment_id: str | None, entity: dict, source: str, actor=None
+    ) -> SettlementResult:
+        """Applies a "this attempt failed" observation. The attempt is
+        always kept — as a FAILED transaction and a ledger entry — and
+        the Payment moves to FAILED (so the customer can try again) only
+        when this is the live order's failure and the payment isn't
+        already paid."""
+        code = _fit(Payment, "failure_code", entity.get("error_code") or "")
+        # Razorpay's own error_description is written for the customer
+        # ("Your payment was declined by the bank"), which is why — unlike
+        # an exception message — it may be stored where the customer can
+        # read it.
+        reason = _fit(Payment, "failure_reason", entity.get("error_description") or "")
+        fields = {k: entity.get(k) for k in (*_SAFE_PAYMENT_FIELDS, *_SAFE_FAILURE_FIELDS)}
+        metadata = {"razorpay_payment_id": razorpay_payment_id, "source": source}
+
+        with transaction.atomic():
+            payment, order = _lock_payment_and_order(payment_order_id)
+            txn_created = False
+            if razorpay_payment_id:
+                txn, txn_created, _previous = PaymentSettlementService._record_transaction(
+                    order, razorpay_payment_id, status=PaymentTransaction.Status.FAILED, fields=fields
+                )
+                if txn_created:
+                    PaymentEventService.log(
+                        payment=payment, event_type=PaymentEvent.EventType.PAYMENT_ATTEMPTED, actor=actor,
+                        description="A payment attempt was recorded.", metadata=metadata,
+                    )
+
+            if payment.is_settled or payment.status == Payment.Status.REFUNDED:
+                # An earlier attempt failing after a later one was paid is
+                # the out-of-order delivery Razorpay's own docs warn about,
+                # not a reason to un-pay anything.
+                result = SettlementResult(payment, True)
+            else:
+                # A failure belongs to one specific order. If this Payment
+                # has since moved on to a newer order (the customer
+                # retried), a late failure for the *old* one says nothing
+                # about the new attempt — and applying it would mark a
+                # live, about-to-succeed retry as failed. Record it; only
+                # the latest order's failures change the Payment.
+                latest_order = payment.orders.order_by("-created_at", "-id").first()
+                if latest_order is not None and latest_order.id != order.id:
+                    PaymentEventService.log(
+                        payment=payment, event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED, actor=actor,
+                        description=f"payment.failed for superseded order {order.razorpay_order_id}; ignored.",
+                        metadata=metadata,
+                    )
+                    result = SettlementResult(payment, False)
+                elif payment.status == Payment.Status.FAILED:
+                    # Another failed attempt on the same order (a declined
+                    # card, then a declined UPI): the customer is shown the
+                    # latest explanation.
+                    payment.failure_code, payment.failure_reason = code, reason
+                    payment.save(update_fields=["failure_code", "failure_reason", "updated_at"])
+                    if txn_created:
+                        PaymentEventService.log(
+                            payment=payment, event_type=PaymentEvent.EventType.FAILED, actor=actor,
+                            description=reason or "Payment failed.", metadata=metadata,
+                        )
+                    result = SettlementResult(payment, False)
+                elif lifecycle.is_valid_transition(payment.status, Payment.Status.FAILED):
+                    payment.status = Payment.Status.FAILED
+                    payment.failure_code, payment.failure_reason = code, reason
+                    payment.save(update_fields=["status", "failure_code", "failure_reason", "updated_at"])
+                    PaymentEventService.log(
+                        payment=payment, event_type=PaymentEvent.EventType.FAILED, actor=actor,
+                        description=reason or "Payment failed.", metadata=metadata,
+                    )
+                    result = SettlementResult(payment, False, changed=True)
+                else:
+                    result = SettlementResult(payment, False)
+        return result
+
+    @staticmethod
+    def record_pending(payment_order_id, *, razorpay_payment_id: str, source: str, actor=None) -> bool:
+        """Applies a "this payment has started but isn't authorized yet"
+        observation (Razorpay's `created`): the Payment is PROCESSING,
+        not failed and not paid. Returns True if this moved it."""
+        with transaction.atomic():
+            payment, _order = _lock_payment_and_order(payment_order_id)
+            if payment.status != Payment.Status.ORDER_CREATED or not lifecycle.is_valid_transition(
+                payment.status, Payment.Status.PENDING
+            ):
+                return False
+            payment.status = Payment.Status.PENDING
+            payment.save(update_fields=["status", "updated_at"])
+            PaymentEventService.log(
+                payment=payment, event_type=PaymentEvent.EventType.VERIFICATION_ATTEMPTED, actor=actor,
+                description="Payment is still pending on Razorpay's side.",
+                metadata={"razorpay_payment_id": razorpay_payment_id, "source": source},
+            )
+            return True
+
+
+class PaymentFinalizationService:
+    """What a settled payment means for the *project*, worked out after
+    the money is committed.
+
+    Deliberately not part of the settlement transaction: the payment is a
+    fact the moment Razorpay confirms it, and the project catching up with
+    that fact is a separate step that may be retried — by a refresh, a
+    later webhook, the delivery hook or the reconcile_payments sweep —
+    without ever risking the money record. Every step here is safe to run
+    more than once, and none of it raises: a failure is logged and the
+    next trigger does it again."""
+
+    @staticmethod
+    def after_payment_change(payment_id) -> None:
+        try:
+            payment = Payment.objects.select_related("booking", "booking__status").get(pk=payment_id)
+            if not payment.is_settled:
+                return
+            if payment.phase == Payment.Phase.ADVANCE_PAYMENT:
+                # The advance is what makes the project eligible for work
+                # (PaymentCalculationService.is_work_eligible reads it
+                # straight from the settled payment). If the project has
+                # meanwhile reached delivery, the final payment is due too.
+                PaymentFinalizationService.mark_final_payment_eligible(payment.booking)
+            else:
+                PaymentFinalizationService._after_final_settled(payment)
+        except Exception:  # noqa: BLE001 — see the class docstring: the money is already recorded.
+            logger.exception("Could not finalize payment %s; it will be retried.", payment_id)
+
+    @staticmethod
+    def _log_once(payment: Payment, event_type: str, description: str, metadata: dict | None = None) -> bool:
+        """Appends a ledger entry unless this payment already has one of
+        that type — under the payment's row lock, so two callers can't
+        both add it. Returns True if this call wrote it."""
+        with transaction.atomic():
+            locked = Payment.objects.select_for_update().get(pk=payment.pk)
+            if locked.events.filter(event_type=event_type).exists():
+                return False
+            PaymentEventService.log(payment=locked, event_type=event_type, description=description, metadata=metadata)
+            return True
+
+    @staticmethod
+    def mark_final_payment_eligible(booking) -> bool:
+        """Records, once, that the project reached the point where its
+        final payment is due — called when the project becomes ready for
+        delivery or is delivered (apps.bookings.services), and when an
+        advance is settled on a project that is already there. Anchored on
+        the advance payment: it is the project's one payment that exists
+        by then. Returns True if this call recorded it."""
+        try:
+            booking = booking.__class__.objects.select_related("status").get(pk=booking.pk)
+            if PaymentOrderService.blocked_reason(booking, Payment.Phase.FINAL_PAYMENT) is not None:
+                return False
+            advance = Payment.objects.filter(booking=booking, phase=Payment.Phase.ADVANCE_PAYMENT).first()
+            if advance is None:
+                return False
+            return PaymentFinalizationService._log_once(
+                advance, PaymentEvent.EventType.FINAL_PAYMENT_ELIGIBLE,
+                "The project reached delivery — the final payment is now due.",
+                {"booking_id": str(booking.id), "project_status": booking.status.code},
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not record final-payment eligibility for booking %s.", booking.pk)
+            return False
+
+    @staticmethod
+    def _after_final_settled(payment: Payment) -> None:
+        booking = payment.booking
+        if PaymentCalculationService.is_fully_paid(booking):
+            PaymentFinalizationService._log_once(
+                payment, PaymentEvent.EventType.PROJECT_PAYMENT_COMPLETED,
+                "The project is fully paid — nothing further is due.",
+                {"booking_id": str(booking.id)},
+            )
+        ProjectCompletionService.complete_if_ready(booking.id)
+
+
+class ProjectCompletionService:
+    """Moves a delivered, fully paid project to COMPLETED — through the
+    Part 5 state machine (BookingService.transition_status), never around
+    it.
+
+    Completion is decided from the backend's verified financial state and
+    the project's own state, never from a browser: the final payment
+    settled and confirmed by Razorpay, the whole agreed price accounted
+    for, no payment of the project waiting on a review, and the delivery
+    on record. The first moment all of those are true — whichever of the
+    final payment, the delivery or an admin's sign-off comes last — the
+    project completes, exactly once."""
+
+    @staticmethod
+    def blocking_reason(booking) -> str | None:
+        """Why this project can't be completed by its payments right now,
+        or None when it can. The status must be `delivered` — the only
+        state the existing machine moves to `completed` from."""
+        from apps.bookings.models import ProjectDelivery
+
+        if booking.status.code != "delivered":
+            return "The project has not been delivered."
+        delivery = ProjectDelivery.objects.filter(booking=booking).first()
+        if delivery is None or delivery.delivered_at is None:
+            return "There is no delivery on record for this project."
+        if not PaymentCalculationService.is_fully_paid(booking):
+            return "The project is not fully paid."
+        if Payment.objects.filter(booking=booking, needs_review=True).exists():
+            return "A payment for this project is waiting for review."
+        return None
+
+    @staticmethod
+    def complete_if_ready(booking_id) -> bool:
+        """Completes the project if every condition holds. Returns True
+        only for the call that actually completed it: the booking row is
+        locked and its status re-read, so two callers racing — a
+        duplicate payment notification, the delivery hook, a sweep — end
+        with exactly one completion, one timeline entry, one set of
+        notifications."""
+        from apps.bookings.models import Booking, BookingTimeline, NotificationEvent, ProjectDelivery
+        from apps.bookings.services import BookingService, NotificationService
+
+        try:
+            with transaction.atomic():
+                booking = Booking.objects.select_for_update(of=("self",)).select_related("status").get(pk=booking_id)
+                if ProjectCompletionService.blocking_reason(booking) is not None:
+                    return False
+
+                booking = BookingService.transition_status(
+                    booking, "completed", actor=None,
+                    note="Final payment verified — the project is complete.",
+                )
+                # Paying the balance on a delivered project is the
+                # customer's acceptance of it, the same terminal condition
+                # the customer's own "Accept delivery" reaches.
+                ProjectDelivery.objects.filter(booking=booking, accepted_at__isnull=True).update(
+                    accepted_at=timezone.now()
+                )
+                BookingTimeline.objects.create(
+                    booking=booking,
+                    event_type=BookingTimeline.EventType.DELIVERY_ACCEPTED,
+                    actor=None,
+                    description="Delivery accepted — the final payment was verified.",
+                    metadata={"trigger": "final_payment_verified"},
+                )
+                BookingTimeline.objects.create(
+                    booking=booking,
+                    event_type=BookingTimeline.EventType.PROJECT_COMPLETED,
+                    actor=None,
+                    description="Project completed — delivered and fully paid.",
+                    metadata={"trigger": "final_payment_verified"},
+                )
+                NotificationService.notify(
+                    recipient=booking.customer,
+                    booking=booking,
+                    event_type=NotificationEvent.EventType.PROJECT_COMPLETED,
+                    message=f'Your project "{booking.website_name}" is complete — thank you for your payment.',
+                )
+                # No amounts in what the developer is told.
+                NotificationService.notify_many(
+                    recipients=[a.developer for a in booking.developer_assignments.filter(is_active=True)],
+                    booking=booking,
+                    event_type=NotificationEvent.EventType.PROJECT_COMPLETED,
+                    message=f'"{booking.website_name}" is complete — the final payment has been received.',
+                )
+                return True
+        except Booking.DoesNotExist:
+            return False
+        except Exception:  # noqa: BLE001 — the payment is already recorded; the sweep completes it later.
+            logger.exception("Could not complete booking %s after its final payment.", booking_id)
+            return False
+
+
 class PaymentVerificationService:
     """Server-side verification of a checkout result. This is the
     only path by which a Payment may ever reach CAPTURED from a
     frontend-initiated request — see the module docstring and the
     spec's 'never mark a payment successful merely because the
-    frontend said so'."""
+    frontend said so'.
+
+    What the browser sends is three strings Razorpay Checkout handed it.
+    Nothing it says — not a status, not an amount, not "success" — is
+    believed: the signature proves the (order, payment) pairing is
+    authentic, and Razorpay's own API is then asked what the payment
+    actually is (its order, amount, currency and status) before
+    anything is recorded."""
 
     @staticmethod
     def verify_payment(
@@ -755,12 +1558,10 @@ class PaymentVerificationService:
         # the Razorpay API cross-check (client.payment.fetch, a
         # network call) is pure validation with no state mutation, so
         # there's nothing to protect yet. The final state-mutating
-        # block below re-fetches under select_for_update() before
-        # writing anything — see that block's comment for why (this
-        # audit found the original "no lock needed, it's all
-        # idempotent" reasoning here was weaker than it looked once
-        # this path has to provably converge with the webhook handler,
-        # not just "probably" converge).
+        # step re-fetches under the row locks before writing anything
+        # (PaymentSettlementService), which is what makes this path and
+        # the webhook provably converge instead of racing on whichever
+        # one reads a stale in-memory status first.
         try:
             payment_order = PaymentOrder.objects.select_related("payment", "payment__booking").get(pk=payment_order_id)
         except PaymentOrder.DoesNotExist:
@@ -784,8 +1585,8 @@ class PaymentVerificationService:
             # must survive the ValidationError raised right after
             # every call site below.
             #
-            # Re-fetches under select_for_update() rather than reusing
-            # the unlocked `payment` read at the top of the enclosing
+            # Re-fetches under the row locks rather than reusing the
+            # unlocked `payment` read at the top of the enclosing
             # function — a stale in-memory status here is worse than
             # just "redundant work": if the webhook already legitimately
             # captured this payment while this call's outer,
@@ -795,8 +1596,7 @@ class PaymentVerificationService:
             # incorrectly move an already-resolved payment. Re-fetching
             # locked closes that.
             with transaction.atomic():
-                locked_order = PaymentOrder.objects.select_for_update().select_related("payment").get(pk=payment_order.id)
-                locked_payment = locked_order.payment
+                locked_payment, _locked_order = _lock_payment_and_order(payment_order.id)
                 if lifecycle.is_valid_transition(locked_payment.status, new_status):
                     locked_payment.status = new_status
                     update_fields = ["status", "updated_at"]
@@ -842,8 +1642,18 @@ class PaymentVerificationService:
             except razorpay.errors.SignatureVerificationError:
                 signature_ok = False
         if not signature_ok:
+            PaymentEventService.log(
+                payment=payment, event_type=PaymentEvent.EventType.SIGNATURE_FAILED, actor=customer,
+                description="The checkout signature did not verify.",
+                metadata={"razorpay_order_id": razorpay_order_id, "razorpay_payment_id": razorpay_payment_id},
+            )
             fail("Signature verification failed.")
             raise ValidationError("Payment verification failed. If you were charged, contact support.")
+        PaymentEventService.log(
+            payment=payment, event_type=PaymentEvent.EventType.SIGNATURE_VERIFIED, actor=customer,
+            description="The checkout signature verified.",
+            metadata={"razorpay_order_id": razorpay_order_id, "razorpay_payment_id": razorpay_payment_id},
+        )
 
         # A valid signature alone only proves that pairing is
         # authentic — it says nothing about the amount actually
@@ -862,7 +1672,7 @@ class PaymentVerificationService:
             # genuinely paid that their payment failed — and, with the
             # old state machine, made every retry unrecordable. Log
             # the attempt, leave the status alone, and let them (or
-            # the webhook) try again.
+            # the webhook, or a status refresh) try again.
             PaymentEventService.log(
                 payment=payment, event_type=PaymentEvent.EventType.VERIFICATION_ATTEMPTED, actor=customer,
                 description="Could not fetch payment details from Razorpay for cross-verification.",
@@ -883,7 +1693,8 @@ class PaymentVerificationService:
             mismatch = f"Amount mismatch: expected {expected_paise} paise, Razorpay reports {razorpay_payment.get('amount')}."
             fail(mismatch)
             _flag_reconciliation_issue(
-                payment, mismatch, actor=customer, metadata={"razorpay_payment_id": razorpay_payment_id}
+                payment, mismatch, actor=customer, metadata={"razorpay_payment_id": razorpay_payment_id},
+                finding=FINDING_AMOUNT_MISMATCH,
             )
             raise ValidationError("The payment amount does not match what was expected.")
 
@@ -893,7 +1704,8 @@ class PaymentVerificationService:
             )
             fail(mismatch)
             _flag_reconciliation_issue(
-                payment, mismatch, actor=customer, metadata={"razorpay_payment_id": razorpay_payment_id}
+                payment, mismatch, actor=customer, metadata={"razorpay_payment_id": razorpay_payment_id},
+                finding=FINDING_CURRENCY_MISMATCH,
             )
             raise ValidationError("The payment currency does not match what was expected.")
 
@@ -916,78 +1728,179 @@ class PaymentVerificationService:
             fail(f"Unexpected Razorpay payment status: {razorpay_status!r}.")
             raise ValidationError("This payment has not completed successfully.")
 
-        # Every check passed — this sequence genuinely is
-        # all-or-nothing, so (unlike the checks above) it does belong
-        # in one atomic block. Re-fetches payment_order (and, via the
-        # join, payment) under select_for_update() here rather than
-        # reusing the unlocked copies read at the top of this
-        # function — this is what makes this path and the webhook
-        # handler's _handle_payment_event (which locks the same way)
-        # provably converge instead of racing on whichever one reads
-        # a stale in-memory status first.
-        is_captured = razorpay_status == "captured"
-        safe_fields = {k: razorpay_payment.get(k) for k in _SAFE_PAYMENT_FIELDS}
-
-        with transaction.atomic():
-            payment_order = PaymentOrder.objects.select_for_update().select_related("payment").get(pk=payment_order.id)
-            payment = payment_order.payment
-
-            PaymentTransaction.objects.update_or_create(
-                razorpay_payment_id=razorpay_payment_id,
-                defaults={
-                    "payment_order": payment_order,
-                    "razorpay_signature": razorpay_signature,
-                    "status": PaymentTransaction.Status.CAPTURED if is_captured else PaymentTransaction.Status.AUTHORIZED,
-                    "method": safe_fields.get("method") or "",
-                    "verified_at": timezone.now(),
-                    "captured_at": timezone.now() if is_captured else None,
-                    "raw_response": safe_fields,
-                },
+        # Every check passed. Hand the validated observation to the one
+        # place that writes a payment's status from gateway news — the
+        # same place the webhook and the status refresh end up.
+        result = PaymentSettlementService.record_payment(
+            payment_order.id,
+            razorpay_payment_id=razorpay_payment_id,
+            razorpay_status=razorpay_status,
+            safe_fields={k: razorpay_payment.get(k) for k in _SAFE_PAYMENT_FIELDS},
+            source=SOURCE_VERIFY,
+            actor=customer,
+            signature=razorpay_signature,
+        )
+        if result.invalid_transition:
+            # Flagged for review inside record_payment; the customer is
+            # told the truth — we saw the payment and a person will look.
+            raise ValidationError(
+                "We received your payment but couldn't record it automatically. Our team will review it — "
+                "please contact support if you don't hear from us."
             )
+        return result.payment
 
-            if payment.is_settled:
-                # Already captured — most likely the webhook won this
-                # race and landed first. Nothing left to do; the
-                # PaymentTransaction upsert above is still correct and
-                # idempotent either way.
+
+def _gateway_payment_entities(client, razorpay_order_id: str) -> list[dict]:
+    """The payments Razorpay has recorded against one order (its
+    "Fetch payments for an order" API), as plain dicts, oldest first.
+    Anything that isn't a payment object is dropped rather than trusted."""
+    response = client.order.payments(razorpay_order_id)
+    items = response.get("items") if isinstance(response, dict) else None
+    entities = [item for item in (items or []) if isinstance(item, dict)]
+    return sorted(entities, key=lambda e: e.get("created_at") if isinstance(e.get("created_at"), int) else 0)
+
+
+class PaymentRefreshService:
+    """The customer's way back after a closed tab, a lost connection or
+    a webhook that is running late: ask Razorpay what really happened to
+    this project's unfinished payments, and record it.
+
+    It is the webhook's twin, not a shortcut around it. What Razorpay
+    returns is checked against the order exactly as a webhook is (same
+    amount, same currency, same order) and recorded through the same
+    PaymentSettlementService, so a refresh, a webhook and a checkout
+    verification can arrive in any order, any number of times, and the
+    payment ends in the one state. The browser supplies nothing but "look
+    again": no status, no amount, no payment id."""
+
+    # Orders checked per payment, newest first — a retry creates a new
+    # order, but a customer can still pay from an older checkout window.
+    MAX_ORDERS_CHECKED = 5
+
+    # Not paid and not refunded: the payments whose real state might be
+    # ahead of ours.
+    _UNFINISHED = (
+        Payment.Status.ORDER_CREATED, Payment.Status.PENDING, Payment.Status.AUTHORIZED,
+        Payment.Status.FAILED, Payment.Status.VERIFICATION_FAILED, Payment.Status.CANCELLED, Payment.Status.EXPIRED,
+    )
+
+    @staticmethod
+    def refresh(booking, *, customer) -> dict:
+        """Returns {"status": ..., "refreshed": bool}. status is one of
+        "updated" (a payment's state changed), "unchanged" (Razorpay was
+        asked; nothing new), "nothing_to_check" (no unfinished payment)
+        or "unavailable" (the gateway can't be reached or is switched
+        off). `refreshed` says whether Razorpay was actually consulted."""
+        payments = list(
+            Payment.objects.filter(booking=booking, customer=customer, status__in=PaymentRefreshService._UNFINISHED)
+            .prefetch_related("orders")
+            .order_by("created_at")
+        )
+
+        changed = False
+        consulted = False
+        unavailable = False
+        if payments:
+            try:
+                client = RazorpayClientFactory.get_client()
+            except ValidationError:
+                client = None
+                unavailable = True
+            if client is not None:
+                for payment in payments:
+                    outcome = PaymentRefreshService._refresh_payment(client, payment, customer)
+                    if outcome is None:
+                        unavailable = True
+                        break
+                    consulted = True
+                    changed = changed or outcome
+
+        # Healing pass. Whether or not Razorpay was consulted, a payment
+        # that is settled but whose project hasn't caught up (the
+        # process died between the two steps) is finished here — this is
+        # the "customer comes back later" path for that case.
+        for settled in Payment.objects.filter(booking=booking, status__in=Payment.SETTLED_STATUSES):
+            PaymentFinalizationService.after_payment_change(settled.id)
+
+        if unavailable and not consulted:
+            return {"status": "unavailable", "refreshed": False}
+        if not payments:
+            return {"status": "nothing_to_check", "refreshed": False}
+        return {"status": "updated" if changed else "unchanged", "refreshed": consulted}
+
+    @staticmethod
+    def _refresh_payment(client, payment: Payment, customer) -> bool | None:
+        """Checks one payment's orders. Returns whether anything changed,
+        or None if Razorpay could not be reached."""
+        changed = False
+        orders = sorted(payment.orders.all(), key=lambda o: (o.created_at, str(o.id)), reverse=True)
+        for order in orders[: PaymentRefreshService.MAX_ORDERS_CHECKED]:
+            try:
+                entities = _gateway_payment_entities(client, order.razorpay_order_id)
+            except _GATEWAY_ERRORS as exc:
                 PaymentEventService.log(
-                    payment=payment, event_type=PaymentEvent.EventType.VERIFIED, actor=customer,
-                    description="Payment was already captured (webhook likely arrived first).",
-                    metadata={"razorpay_payment_id": razorpay_payment_id},
+                    payment=payment, event_type=PaymentEvent.EventType.VERIFICATION_ATTEMPTED, actor=customer,
+                    description="Could not fetch payment details from Razorpay for a status refresh.",
+                    metadata={"razorpay_order_id": order.razorpay_order_id, "error": _error_detail(exc)},
                 )
-                if is_captured:
-                    _flag_duplicate_capture(payment, razorpay_payment_id, actor=customer)
-                return payment
+                return None
+            for entity in entities:
+                changed = PaymentRefreshService._apply_entity(order, payment, entity, customer) or changed
+        return changed
 
-            # PAID is permanent. ATTEMPTED is an *active* status, so it is
-            # only ever applied to an order that is still active: a
-            # retired (CANCELLED / EXPIRED) order that gets an
-            # authorization must not become live again beside the newer
-            # order that replaced it — the database allows one live
-            # order per Payment, and this is the customer paying from a
-            # checkout window they left open.
-            if is_captured:
-                payment_order.status = PaymentOrder.Status.PAID
-                payment_order.save(update_fields=["status", "updated_at"])
-            elif payment_order.status in PaymentOrder.ACTIVE_STATUSES:
-                payment_order.status = PaymentOrder.Status.ATTEMPTED
-                payment_order.save(update_fields=["status", "updated_at"])
+    @staticmethod
+    def _apply_entity(order: PaymentOrder, payment: Payment, entity: dict, customer) -> bool:
+        razorpay_payment_id = entity.get("id")
+        status = entity.get("status")
+        if (
+            entity.get("order_id") != order.razorpay_order_id
+            or not isinstance(razorpay_payment_id, str)
+            or not 0 < len(razorpay_payment_id) <= PaymentTransaction._meta.get_field("razorpay_payment_id").max_length
+        ):
+            return False
+        metadata = {"razorpay_payment_id": razorpay_payment_id}
 
-            new_status = Payment.Status.CAPTURED if is_captured else Payment.Status.AUTHORIZED
-            if payment.status != new_status:
-                _transition(payment, new_status)
-            if is_captured:
-                payment.captured_at = timezone.now()
-                payment.save(update_fields=["captured_at"])
-
-            PaymentEventService.log(
-                payment=payment,
-                event_type=PaymentEvent.EventType.VERIFIED if is_captured else PaymentEvent.EventType.VERIFICATION_ATTEMPTED,
-                actor=customer,
-                description=f"Payment verified — Razorpay status {razorpay_status}.",
-                metadata={"razorpay_payment_id": razorpay_payment_id},
+        if status == "created":
+            return PaymentSettlementService.record_pending(
+                order.id, razorpay_payment_id=razorpay_payment_id, source=SOURCE_REFRESH, actor=customer
             )
-        return payment
+        if status == "failed":
+            return PaymentSettlementService.record_failure(
+                order.id, razorpay_payment_id=razorpay_payment_id, entity=entity, source=SOURCE_REFRESH, actor=customer
+            ).changed
+        if status not in ("authorized", "captured"):
+            # "refunded" is the refund webhooks' to record; anything else
+            # is not something to act on.
+            return False
+
+        # Same two checks the webhook and the checkout verification make:
+        # money of a different amount or currency than the order was
+        # created for is recorded as a mismatch for an admin and never
+        # counted as paid.
+        expected_paise = to_paise(order.amount)
+        if entity.get("amount") != expected_paise:
+            _flag_reconciliation_issue(
+                payment, f"Razorpay reports amount {entity.get('amount')} but the order was for {expected_paise}.",
+                actor=customer, metadata=metadata, finding=FINDING_AMOUNT_MISMATCH,
+            )
+            return False
+        if entity.get("currency") != order.currency:
+            _flag_reconciliation_issue(
+                payment, f"Razorpay reports currency {entity.get('currency')} but the order was in {order.currency}.",
+                actor=customer, metadata=metadata, finding=FINDING_CURRENCY_MISMATCH,
+            )
+            return False
+
+        before = payment.status
+        result = PaymentSettlementService.record_payment(
+            order.id,
+            razorpay_payment_id=razorpay_payment_id,
+            razorpay_status=status,
+            safe_fields={k: entity.get(k) for k in _SAFE_PAYMENT_FIELDS},
+            source=SOURCE_REFRESH,
+            actor=customer,
+        )
+        return result.changed or (result.payment.status != before)
 
 
 class WebhookService:
@@ -1009,19 +1922,37 @@ class WebhookService:
     HANDLED_REFUND_EVENTS = {"refund.created", "refund.processed", "refund.failed"}
 
     @staticmethod
+    def _signature_is_valid(raw_body: str, signature, secret: str) -> bool:
+        """Whether `signature` is Razorpay's HMAC of `raw_body` under the
+        webhook secret. Same non-ASCII guard as checkout verification: the
+        SDK's constant-time compare raises TypeError on non-ASCII text,
+        and a header value is exactly the kind of thing a stranger
+        controls."""
+        if not (isinstance(signature, str) and signature.isascii()):
+            return False
+        try:
+            razorpay.Utility(razorpay.Client(auth=("x", "x"))).verify_webhook_signature(raw_body, signature, secret)
+        except razorpay.errors.SignatureVerificationError:
+            return False
+        return True
+
+    @staticmethod
     def process_webhook(*, raw_body: str, signature: str, event_id: str) -> WebhookEvent:
-        # No outer @transaction.atomic here — same reasoning as
-        # verify_payment above. Every write below is either a single
-        # statement (already atomic on its own) or, where several
-        # writes genuinely need to succeed or fail together (see
-        # _handle_payment_event/_handle_refund_event), wrapped in its
-        # own targeted `with transaction.atomic():` block that isn't
-        # nested inside anything this function later raises out of.
-        # The bug this avoids: a blanket outer atomic would silently
-        # roll back the WebhookEvent row itself the moment any
-        # downstream check raises — exactly the row the spec requires
-        # to survive ("store webhook event... support idempotency")
-        # even when (especially when) processing fails.
+        # Three stages, each in its own transaction on purpose:
+        #   1. the *claim* — the delivery is recorded (and committed) first,
+        #      so that a handler that fails still leaves the
+        #      WebhookEvent row recording the attempt, exactly the row the
+        #      spec requires to survive ("store webhook event... support
+        #      idempotency") even when — especially when — processing fails;
+        #   2. the *processing* — under a lock on that row, with the
+        #      "processed" mark written in the same transaction as the
+        #      handler's effects, so an event's effects and its processed
+        #      flag land together or not at all;
+        #   3. on failure, the error is written to the claimed row.
+        # A second delivery of the same event id — Razorpay's at-least-once
+        # retries, or a genuinely concurrent duplicate — waits on the row
+        # lock in stage 2 and then finds it processed: the event is never
+        # processed twice.
         if not event_id:
             raise ValidationError("Missing x-razorpay-event-id header.")
         # The header is attacker-controlled until the signature checks
@@ -1030,32 +1961,31 @@ class WebhookService:
         if len(event_id) > WebhookEvent._meta.get_field("razorpay_event_id").max_length:
             raise ValidationError("Invalid x-razorpay-event-id header.")
 
+        config = RazorpayClientFactory.get_config()
+        secret = config.razorpay_webhook_secret
+
         existing = WebhookEvent.objects.filter(razorpay_event_id=event_id).first()
         if existing and existing.processed:
             # Razorpay's at-least-once delivery means retries are
-            # expected and normal, not an error condition — a
+            # expected and normal, not an error condition — an
             # already-processed duplicate is a silent no-op, not a
             # 4xx (a 4xx would make Razorpay keep retrying forever).
+            # Cheapest check first, before any HMAC work. It is noted in
+            # the ledger only when the delivery is genuinely Razorpay's
+            # (its signature checks out), so a stranger replaying a known
+            # event id cannot write ledger rows.
+            if secret and WebhookService._signature_is_valid(raw_body, signature, secret):
+                PaymentEventService.log(
+                    event_type=PaymentEvent.EventType.WEBHOOK_DUPLICATE,
+                    description=f"Duplicate delivery of webhook event {event_id} ignored.",
+                    metadata={"razorpay_event_id": event_id},
+                )
             return existing
 
-        config = RazorpayClientFactory.get_config()
-        if not config.razorpay_webhook_secret:
+        if not secret:
             raise ValidationError("Webhook secret is not configured.")
 
-        # Same non-ASCII guard as checkout verification: the SDK's
-        # constant-time compare raises TypeError on non-ASCII text, and a
-        # header value is exactly the kind of thing a stranger controls.
-        signature_verified = False
-        if isinstance(signature, str) and signature.isascii():
-            try:
-                razorpay.Utility(razorpay.Client(auth=("x", "x"))).verify_webhook_signature(
-                    raw_body, signature, config.razorpay_webhook_secret
-                )
-                signature_verified = True
-            except razorpay.errors.SignatureVerificationError:
-                signature_verified = False
-
-        if not signature_verified:
+        if not WebhookService._signature_is_valid(raw_body, signature, secret):
             # get_or_create, not update_or_create: a previously
             # *verified* row for this id (a real event whose processing
             # failed and is awaiting Razorpay's retry) must not be
@@ -1086,23 +2016,41 @@ class WebhookService:
             WebhookEvent, "event_type", raw_event_type if isinstance(raw_event_type, str) and raw_event_type else "unknown"
         )
 
-        webhook_event, _ = WebhookEvent.objects.update_or_create(
-            razorpay_event_id=event_id,
-            defaults={"event_type": event_type, "payload": payload, "signature_verified": True, "error_message": ""},
-        )
+        # Stage 1: claim. A row left by an earlier *unverified* delivery
+        # of this id is upgraded to the verified one.
+        with transaction.atomic():
+            claimed, created = WebhookEvent.objects.select_for_update().get_or_create(
+                razorpay_event_id=event_id,
+                defaults={"event_type": event_type, "payload": payload, "signature_verified": True, "error_message": ""},
+            )
+            if not created and not claimed.signature_verified:
+                claimed.event_type = event_type
+                claimed.payload = payload
+                claimed.signature_verified = True
+                claimed.error_message = ""
+                claimed.save(update_fields=["event_type", "payload", "signature_verified", "error_message"])
 
+        # Stage 2: process, once.
         try:
-            WebhookService._route_event(webhook_event, payload, event_type)
+            with transaction.atomic():
+                webhook_event = WebhookEvent.objects.select_for_update().get(pk=claimed.pk)
+                if webhook_event.processed:
+                    PaymentEventService.log(
+                        event_type=PaymentEvent.EventType.WEBHOOK_DUPLICATE,
+                        description=f"Duplicate delivery of webhook event {event_id} ignored.",
+                        metadata={"razorpay_event_id": event_id},
+                    )
+                    return webhook_event
+                WebhookService._route_event(webhook_event, payload, event_type)
+                webhook_event.processed = True
+                webhook_event.processed_at = timezone.now()
+                webhook_event.error_message = ""
+                webhook_event.save(update_fields=["processed", "processed_at", "error_message"])
         except Exception as exc:  # noqa: BLE001 — deliberately broad: any handler failure must still
             # leave the WebhookEvent row recording the attempt, so a bug in one
             # handler doesn't look identical to "never received" on retry.
-            webhook_event.error_message = str(exc)[:500]
-            webhook_event.save(update_fields=["error_message"])
+            WebhookEvent.objects.filter(pk=claimed.pk, processed=False).update(error_message=str(exc)[:500])
             raise
-
-        webhook_event.processed = True
-        webhook_event.processed_at = timezone.now()
-        webhook_event.save(update_fields=["processed", "processed_at"])
         return webhook_event
 
     @staticmethod
@@ -1116,7 +2064,9 @@ class WebhookService:
             # capture — payment.captured (handled above) is the
             # signal this app acts on, so there's nothing further to
             # do here beyond the WebhookEvent row already recording
-            # receipt of it.
+            # receipt of it. (A capture whose payment.captured was never
+            # delivered is found by the customer's status refresh and by
+            # the reconciliation check.)
             pass
         else:
             PaymentEventService.log(
@@ -1125,149 +2075,93 @@ class WebhookService:
 
     @staticmethod
     def _handle_payment_event(payload: dict, event_type: str, razorpay_event_id: str) -> None:
-        # Wrapped as one unit — select_for_update() below requires an
-        # active transaction (Django raises otherwise), and everything
-        # in this function is "the effects of processing one webhook
-        # event," which genuinely belongs together: either they all
-        # land, or (on a real, unexpected DB error) none do, and
-        # process_webhook's caller records that failure via the
-        # WebhookEvent row's error_message rather than silently
-        # losing track of it.
-        with transaction.atomic():
-            payment_entity = _dig(payload, "payload", "payment", "entity")
-            razorpay_payment_id = payment_entity.get("id")
-            razorpay_order_id = payment_entity.get("order_id")
+        """payment.authorized / payment.captured / payment.failed. This
+        handler validates what the webhook says against the order it names
+        and then hands the observation to PaymentSettlementService — the
+        same place a checkout verification ends up — so the two arrive at
+        one state however they interleave."""
+        payment_entity = _dig(payload, "payload", "payment", "entity")
+        razorpay_payment_id = payment_entity.get("id")
+        razorpay_order_id = payment_entity.get("order_id")
+        event_metadata = {"razorpay_payment_id": razorpay_payment_id, "razorpay_event_id": razorpay_event_id}
 
-            if not razorpay_order_id:
-                PaymentEventService.log(
-                    event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED,
-                    description=f"Webhook {event_type} had no order_id; ignored.",
-                    metadata={"razorpay_payment_id": razorpay_payment_id, "razorpay_event_id": razorpay_event_id},
-                )
-                return
-
-            payment_order = (
-                PaymentOrder.objects.select_for_update()
-                .select_related("payment")
-                .filter(razorpay_order_id=razorpay_order_id)
-                .first()
+        if not razorpay_order_id:
+            PaymentEventService.log(
+                event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED,
+                description=f"Webhook {event_type} had no order_id; ignored.",
+                metadata=event_metadata,
             )
-            if not payment_order:
-                PaymentEventService.log(
-                    event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED,
-                    description=f"Webhook {event_type} referenced unknown order {razorpay_order_id}.",
-                    metadata={"razorpay_order_id": razorpay_order_id, "razorpay_event_id": razorpay_event_id},
-                )
-                return
+            return
 
-            payment = payment_order.payment
+        payment_order = PaymentOrder.objects.select_related("payment").filter(razorpay_order_id=razorpay_order_id).first()
+        if not payment_order:
+            PaymentEventService.log(
+                event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED,
+                description=f"Webhook {event_type} referenced unknown order {razorpay_order_id}.",
+                metadata={"razorpay_order_id": razorpay_order_id, "razorpay_event_id": razorpay_event_id},
+            )
+            return
+
+        payment = payment_order.payment
+        PaymentEventService.log(
+            payment=payment, event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED,
+            description=f"Webhook received: {event_type}.", metadata=event_metadata,
+        )
+
+        # A payment id is what a transaction is recorded under; a body
+        # without a usable one can't be recorded, and retrying it would
+        # never change that.
+        has_payment_id = (
+            isinstance(razorpay_payment_id, str)
+            and 0 < len(razorpay_payment_id) <= PaymentTransaction._meta.get_field("razorpay_payment_id").max_length
+        )
+
+        if event_type == "payment.failed":
+            PaymentSettlementService.record_failure(
+                payment_order.id,
+                razorpay_payment_id=razorpay_payment_id if has_payment_id else None,
+                entity=payment_entity, source=SOURCE_WEBHOOK,
+            )
+            return
+
+        if not has_payment_id:
             PaymentEventService.log(
                 payment=payment, event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED,
-                description=f"Webhook received: {event_type}.",
-                metadata={"razorpay_payment_id": razorpay_payment_id, "razorpay_event_id": razorpay_event_id},
+                description=f"Webhook {event_type} had no usable payment id; ignored.", metadata=event_metadata,
             )
+            return
 
-            if payment.is_settled or payment.status == Payment.Status.REFUNDED:
-                # Already paid (most likely via the synchronous verify
-                # endpoint, with this webhook arriving moments later as
-                # Razorpay's own confirmation) — the payment event is
-                # still logged above, but there's no state left to change,
-                # and payment.failed arriving after a genuine capture is
-                # exactly the late/out-of-order delivery Razorpay's own
-                # docs warn about, not a reason to un-capture anything.
-                # A capture for a *different* Razorpay payment is a
-                # second charge and is flagged for review.
-                if event_type == "payment.captured":
-                    _flag_duplicate_capture(payment, razorpay_payment_id)
-                return
-
-            if event_type == "payment.failed":
-                # A failure belongs to one specific order. If this
-                # Payment has since moved on to a newer order (the
-                # customer retried), a late payment.failed for the
-                # *old* one says nothing about the new attempt — and
-                # applying it would mark a live, about-to-succeed retry
-                # as failed. Record it; only the latest order's
-                # failures change the Payment.
-                latest_order = payment.orders.order_by("-created_at", "-id").first()
-                if latest_order is not None and latest_order.id != payment_order.id:
-                    PaymentEventService.log(
-                        payment=payment, event_type=PaymentEvent.EventType.WEBHOOK_RECEIVED,
-                        description=f"payment.failed for superseded order {razorpay_order_id}; ignored.",
-                        metadata={"razorpay_payment_id": razorpay_payment_id, "razorpay_event_id": razorpay_event_id},
-                    )
-                    return
-                if lifecycle.is_valid_transition(payment.status, Payment.Status.FAILED):
-                    payment.status = Payment.Status.FAILED
-                    # Razorpay's own error_description is written for the
-                    # customer ("Your payment was declined by the bank"),
-                    # which is why — unlike an exception message — it
-                    # may be stored where the customer can read it.
-                    payment.failure_code = _fit(Payment, "failure_code", payment_entity.get("error_code") or "")
-                    payment.failure_reason = _fit(Payment, "failure_reason", payment_entity.get("error_description") or "")
-                    payment.save(update_fields=["status", "failure_code", "failure_reason", "updated_at"])
-                    PaymentEventService.log(
-                        payment=payment, event_type=PaymentEvent.EventType.FAILED,
-                        description=payment.failure_reason or "Payment failed.",
-                    )
-                return
-
-            expected_paise = to_paise(payment_order.amount)
-            if payment_entity.get("amount") != expected_paise:
-                _flag_reconciliation_issue(
-                    payment, f"Webhook amount {payment_entity.get('amount')} != expected {expected_paise}.",
-                    metadata={"razorpay_payment_id": razorpay_payment_id},
-                )
-                return
-
-            # The synchronous verify path checks currency as well as
-            # amount; the webhook path must hold the same line, or a
-            # 500 USD capture would satisfy a 500 INR order here.
-            if payment_entity.get("currency") != payment_order.currency:
-                _flag_reconciliation_issue(
-                    payment,
-                    f"Webhook currency {payment_entity.get('currency')} != expected {payment_order.currency}.",
-                    metadata={"razorpay_payment_id": razorpay_payment_id},
-                )
-                return
-
-            is_captured = event_type == "payment.captured"
-            safe_fields = {k: payment_entity.get(k) for k in _SAFE_PAYMENT_FIELDS}
-            PaymentTransaction.objects.update_or_create(
-                razorpay_payment_id=razorpay_payment_id,
-                defaults={
-                    "payment_order": payment_order,
-                    "status": PaymentTransaction.Status.CAPTURED if is_captured else PaymentTransaction.Status.AUTHORIZED,
-                    "method": _fit(PaymentTransaction, "method", safe_fields.get("method")),
-                    "verified_at": timezone.now(),
-                    "captured_at": timezone.now() if is_captured else None,
-                    "raw_response": safe_fields,
-                },
+        expected_paise = to_paise(payment_order.amount)
+        if payment_entity.get("amount") != expected_paise:
+            _flag_reconciliation_issue(
+                payment, f"Webhook amount {payment_entity.get('amount')} != expected {expected_paise}.",
+                metadata={"razorpay_payment_id": razorpay_payment_id}, finding=FINDING_AMOUNT_MISMATCH,
             )
+            return
 
-            new_status = Payment.Status.CAPTURED if is_captured else Payment.Status.AUTHORIZED
-            if lifecycle.is_valid_transition(payment.status, new_status):
-                payment.status = new_status
-                if is_captured:
-                    payment.captured_at = timezone.now()
-                    # A retired order that is paid becomes PAID; an
-                    # authorization alone never changes an order's status
-                    # here (see verify_payment on why ATTEMPTED must not
-                    # be applied to a retired order).
-                    payment_order.status = PaymentOrder.Status.PAID
-                    payment_order.save(update_fields=["status", "updated_at"])
-                payment.save(update_fields=["status", "captured_at", "updated_at"])
-                PaymentEventService.log(
-                    payment=payment,
-                    event_type=PaymentEvent.EventType.CAPTURED if is_captured else PaymentEvent.EventType.VERIFIED,
-                    description=f"Payment {new_status.lower()} via webhook.",
-                    metadata={"razorpay_payment_id": razorpay_payment_id},
-                )
-            else:
-                _flag_reconciliation_issue(
-                    payment, f"Webhook {event_type} attempted invalid transition {payment.status} -> {new_status}; ignored.",
-                    metadata={"razorpay_payment_id": razorpay_payment_id},
-                )
+        # The synchronous verify path checks currency as well as
+        # amount; the webhook path must hold the same line, or a
+        # 500 USD capture would satisfy a 500 INR order here.
+        if payment_entity.get("currency") != payment_order.currency:
+            _flag_reconciliation_issue(
+                payment,
+                f"Webhook currency {payment_entity.get('currency')} != expected {payment_order.currency}.",
+                metadata={"razorpay_payment_id": razorpay_payment_id}, finding=FINDING_CURRENCY_MISMATCH,
+            )
+            return
+
+        result = PaymentSettlementService.record_payment(
+            payment_order.id,
+            razorpay_payment_id=razorpay_payment_id,
+            razorpay_status="captured" if event_type == "payment.captured" else "authorized",
+            safe_fields={k: payment_entity.get(k) for k in _SAFE_PAYMENT_FIELDS},
+            source=SOURCE_WEBHOOK,
+        )
+        if result.invalid_transition:
+            # Already flagged for review inside record_payment. Not an
+            # error to raise: a handler failing loudly just makes Razorpay
+            # retry the same "invalid" transition forever.
+            return
 
     @staticmethod
     def _handle_refund_event(payload: dict, event_type: str) -> None:
@@ -1396,7 +2290,15 @@ class ReconciliationService:
     becomes a PaymentEvent and puts the payment in the manual-review
     queue (Payment.needs_review), per the spec's 'do not silently
     overwrite history'. An admin closes a review with resolve_review,
-    which is itself an audited event."""
+    which is itself an audited event.
+
+    A check looks at three things on Razorpay's side — each order's
+    status, and the payments recorded against each order — and reports
+    findings by code (the FINDING_* constants): the internal record says
+    paid and Razorpay doesn't, Razorpay captured and the internal record
+    doesn't say paid, an amount or currency that differs from the order,
+    a captured payment with no transaction on record, and more than one
+    captured payment for what should have been paid once."""
 
     # A Payment has one order per attempt; a handful at most. The cap
     # only guards against a pathological row making one reconcile call
@@ -1411,17 +2313,23 @@ class ReconciliationService:
         Payment.Status.CAPTURED, Payment.Status.PARTIALLY_REFUNDED, Payment.Status.REFUNDED,
     }
 
+    # Razorpay payment statuses that mean the money was captured at some
+    # point (a fully refunded payment reads "refunded").
+    _GATEWAY_PAID = {"captured", "refunded"}
+
     @staticmethod
     def reconcile(payment: Payment, *, actor=None, log_match: bool = True) -> dict:
         orders = list(payment.orders.order_by("-created_at", "-id")[: ReconciliationService.MAX_ORDERS_CHECKED])
         if not orders:
-            return {"status": "no_order", "match": None}
+            return {"status": "no_order", "match": None, "findings": []}
 
         client = RazorpayClientFactory.get_client()
         statuses: dict[str, str | None] = {}
+        gateway_payments: list[tuple[PaymentOrder, dict]] = []
         for order in orders:
             try:
                 razorpay_order = client.order.fetch(order.razorpay_order_id)
+                entities = _gateway_payment_entities(client, order.razorpay_order_id)
             except _GATEWAY_ERRORS as exc:
                 # Neither agreement nor disagreement — the check itself
                 # couldn't run, so there is nothing to flag for review.
@@ -1430,8 +2338,9 @@ class ReconciliationService:
                     description="Could not fetch order from Razorpay for reconciliation.",
                     metadata={"razorpay_order_id": order.razorpay_order_id, "error": _error_detail(exc)},
                 )
-                return {"status": "fetch_failed", "match": None}
+                return {"status": "fetch_failed", "match": None, "findings": []}
             statuses[order.razorpay_order_id] = razorpay_order.get("status")  # created / attempted / paid
+            gateway_payments.extend((order, entity) for entity in entities)
 
         # Every order is checked, not just the newest: a customer who
         # paid an *earlier* order from a checkout window they left open
@@ -1439,41 +2348,95 @@ class ReconciliationService:
         # the retry order that came after would call that a mismatch.
         latest_status = statuses[orders[0].razorpay_order_id]
         paid_order_ids = [order_id for order_id, status in statuses.items() if status == "paid"]
+        paid_entities = [
+            (order, entity) for order, entity in gateway_payments
+            if entity.get("status") in ReconciliationService._GATEWAY_PAID
+        ]
+        paid_payment_ids = {entity.get("id") for _order, entity in paid_entities if entity.get("id")}
         internal_paid = payment.status in ReconciliationService._WAS_PAID
-        razorpay_paid = bool(paid_order_ids)
+        razorpay_paid = bool(paid_order_ids) or bool(paid_entities)
         result_extra = {"razorpay_order_status": latest_status, "razorpay_order_statuses": statuses}
 
-        if len(paid_order_ids) > 1:
-            _flag_reconciliation_issue(
-                payment,
-                f"Razorpay reports {len(paid_order_ids)} paid orders for this one payment — the customer appears "
-                "to have been charged more than once.",
-                actor=actor, metadata={"paid_order_ids": paid_order_ids, "internal_status": payment.status},
-            )
-            return {"status": "mismatch", "match": False, **result_extra}
+        findings: list[dict] = []
 
-        if internal_paid != razorpay_paid:
-            _flag_reconciliation_issue(
-                payment,
+        def finding(code: str, detail: str, metadata: dict | None = None) -> None:
+            findings.append({"code": code, "detail": detail})
+            _flag_reconciliation_issue(payment, detail, actor=actor, metadata=metadata, finding=code)
+
+        # More than one capture for what should be one payment.
+        if len(paid_order_ids) > 1 or len(paid_payment_ids) > 1:
+            finding(
+                FINDING_DUPLICATE_TRANSACTION,
+                f"Razorpay reports {max(len(paid_order_ids), len(paid_payment_ids))} paid orders or captured payments "
+                "for this one payment — the customer appears to have been charged more than once.",
+                {"paid_order_ids": paid_order_ids, "paid_payment_ids": sorted(paid_payment_ids),
+                 "internal_status": payment.status},
+            )
+
+        # Every captured payment, against the order it was made for.
+        known_ids = set(
+            PaymentTransaction.objects.filter(razorpay_payment_id__in=paid_payment_ids).values_list(
+                "razorpay_payment_id", flat=True
+            )
+        )
+        for order, entity in paid_entities:
+            razorpay_payment_id = entity.get("id")
+            metadata = {"razorpay_payment_id": razorpay_payment_id, "razorpay_order_id": order.razorpay_order_id}
+            expected_paise = to_paise(order.amount)
+            if entity.get("amount") != expected_paise:
+                finding(
+                    FINDING_AMOUNT_MISMATCH,
+                    f"Razorpay payment {razorpay_payment_id} was captured for {entity.get('amount')} but the order "
+                    f"was for {expected_paise}.",
+                    metadata,
+                )
+            if entity.get("currency") != order.currency:
+                finding(
+                    FINDING_CURRENCY_MISMATCH,
+                    f"Razorpay payment {razorpay_payment_id} was captured in {entity.get('currency')} but the order "
+                    f"was in {order.currency}.",
+                    metadata,
+                )
+            if razorpay_payment_id and razorpay_payment_id not in known_ids:
+                finding(
+                    FINDING_MISSING_INTERNAL_TRANSACTION,
+                    f"Razorpay payment {razorpay_payment_id} was captured but no transaction for it is recorded here.",
+                    metadata,
+                )
+
+        if internal_paid and not razorpay_paid:
+            finding(
+                FINDING_INTERNAL_PAID_RAZORPAY_DIFFERS,
                 f"Internal status {payment.status} (paid={internal_paid}) disagrees with "
                 f"Razorpay order status {latest_status} (paid={razorpay_paid}).",
-                actor=actor, metadata={"razorpay_order_status": latest_status, "internal_status": payment.status},
+                {"razorpay_order_status": latest_status, "internal_status": payment.status},
             )
-            return {"status": "mismatch", "match": False, **result_extra}
+        elif razorpay_paid and not internal_paid:
+            finding(
+                FINDING_RAZORPAY_CAPTURED_INTERNAL_PENDING,
+                f"Internal status {payment.status} (paid={internal_paid}) disagrees with "
+                f"Razorpay order status {latest_status} (paid={razorpay_paid}).",
+                {"razorpay_order_status": latest_status, "internal_status": payment.status},
+            )
+
+        if findings:
+            return {"status": "mismatch", "match": False, "findings": findings, **result_extra}
 
         if log_match:
             PaymentEventService.log(
                 payment=payment, event_type=PaymentEvent.EventType.RECONCILIATION_OK, actor=actor,
                 description="Internal and Razorpay payment state agree.",
             )
-        return {"status": "match", "match": True, **result_extra}
+        return {"status": "match", "match": True, "findings": [], **result_extra}
 
     @staticmethod
     def resolve_review(payment: Payment, *, admin, note: str) -> Payment:
         """An admin's sign-off on a flagged payment. Clears the
         needs_review marker and records who did it and why — the
         written note is required, because 'why was this closed' is the
-        whole point of the audit trail. Touches nothing financial."""
+        whole point of the audit trail. Touches nothing financial —
+        except that a project whose completion was waiting only on this
+        review now completes."""
         note = (note or "").strip()
         if not note:
             raise ValidationError("A note explaining the review outcome is required.")
@@ -1487,4 +2450,32 @@ class ReconciliationService:
                 description=f"Manual review completed: {note}", metadata={"note": note},
             )
         locked.refresh_from_db()
+        ProjectCompletionService.complete_if_ready(locked.booking_id)
         return locked
+
+    @staticmethod
+    def overview() -> dict:
+        """The counts and the latest findings the admin's reconciliation
+        panel shows — read from the records, never computed in the
+        browser. `last_checked_at` is when a reconciliation check (an
+        admin's, or the scheduled one) last ran."""
+        flagged = Payment.objects.filter(needs_review=True)
+        money_received = list(ReconciliationService._WAS_PAID)
+        recent = (
+            PaymentEvent.objects.filter(event_type=PaymentEvent.EventType.RECONCILIATION_MISMATCH)
+            .select_related("actor")
+            .order_by("-created_at", "-id")[:10]
+        )
+        last_checked = PaymentEvent.objects.filter(
+            event_type__in=[PaymentEvent.EventType.RECONCILIATION_OK, PaymentEvent.EventType.RECONCILIATION_MISMATCH]
+        ).aggregate(last=Max("created_at"))["last"]
+        return {
+            "needs_review": flagged.count(),
+            "needs_review_settled": flagged.filter(status__in=money_received).count(),
+            "needs_review_unsettled": flagged.exclude(status__in=money_received).count(),
+            "needs_review_advance": flagged.filter(phase=Payment.Phase.ADVANCE_PAYMENT).count(),
+            "needs_review_final": flagged.filter(phase=Payment.Phase.FINAL_PAYMENT).count(),
+            "verification_failed": Payment.objects.filter(status=Payment.Status.VERIFICATION_FAILED).count(),
+            "last_checked_at": last_checked,
+            "recent_findings": list(recent),
+        }

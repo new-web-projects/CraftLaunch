@@ -51,11 +51,19 @@ status.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 from django.conf import settings
 from django.db import models
+from django.db.models import F
+from django.db.models.functions import Abs
+from django.db.models.lookups import LessThan
 
 from apps.bookings.models import Booking
 from apps.core.models import TimeStampedModel, UUIDModel
+
+from . import lifecycle
+from .money import split_advance_and_final
 
 
 class Payment(UUIDModel, TimeStampedModel):
@@ -158,6 +166,17 @@ class Payment(UUIDModel, TimeStampedModel):
     @property
     def is_settled(self) -> bool:
         return self.status in self.SETTLED_STATUSES
+
+    @property
+    def display_state(self) -> str:
+        """The state a customer is shown for this payment — the
+        backend's decision (lifecycle.display_state), never something a
+        browser works out from the raw status."""
+        return lifecycle.display_state(self.status, needs_review=self.needs_review)
+
+    @property
+    def display_state_display(self) -> str:
+        return lifecycle.DISPLAY_STATE_LABELS[self.display_state]
 
 
 class PaymentOrder(UUIDModel, TimeStampedModel):
@@ -279,6 +298,25 @@ class PaymentEvent(models.Model):
         RECONCILIATION_MISMATCH = "RECONCILIATION_MISMATCH", "Reconciliation mismatch"
         RECONCILIATION_OK = "RECONCILIATION_OK", "Reconciliation confirmed"
         REVIEW_RESOLVED = "REVIEW_RESOLVED", "Manual review completed"
+        # --- Part 7: the rest of the payment-event ledger. Together with
+        # the types above these cover every moment the spec lists:
+        # ORDER_CREATED, PAYMENT_ATTEMPTED, PAYMENT_AUTHORIZED,
+        # PAYMENT_CAPTURED (= CAPTURED), PAYMENT_FAILED (= FAILED),
+        # SIGNATURE_VERIFIED, SIGNATURE_FAILED, WEBHOOK_RECEIVED,
+        # WEBHOOK_DUPLICATE, AMOUNT_MISMATCH, CURRENCY_MISMATCH,
+        # RECONCILIATION_REQUIRED (= RECONCILIATION_MISMATCH, together
+        # with Payment.needs_review), FINAL_PAYMENT_ELIGIBLE and
+        # PROJECT_PAYMENT_COMPLETED. The older names stay as they are —
+        # renaming a stored value would rewrite history.
+        PAYMENT_ATTEMPTED = "PAYMENT_ATTEMPTED", "Payment attempted"
+        PAYMENT_AUTHORIZED = "PAYMENT_AUTHORIZED", "Payment authorized"
+        SIGNATURE_VERIFIED = "SIGNATURE_VERIFIED", "Payment signature verified"
+        SIGNATURE_FAILED = "SIGNATURE_FAILED", "Payment signature failed"
+        WEBHOOK_DUPLICATE = "WEBHOOK_DUPLICATE", "Duplicate webhook ignored"
+        AMOUNT_MISMATCH = "AMOUNT_MISMATCH", "Amount mismatch"
+        CURRENCY_MISMATCH = "CURRENCY_MISMATCH", "Currency mismatch"
+        FINAL_PAYMENT_ELIGIBLE = "FINAL_PAYMENT_ELIGIBLE", "Final payment became eligible"
+        PROJECT_PAYMENT_COMPLETED = "PROJECT_PAYMENT_COMPLETED", "Project payments completed"
 
     payment = models.ForeignKey(Payment, on_delete=models.CASCADE, null=True, blank=True, related_name="events")
     event_type = models.CharField(max_length=30, choices=EventType.choices)
@@ -372,17 +410,43 @@ class WebhookEvent(models.Model):
 
 class ProjectPriceSnapshot(models.Model):
     """
-    The agreed price, frozen the moment a booking becomes financially
-    active (the first time any PaymentOrder is created for it — see
-    PaymentCalculationService.get_or_create_snapshot). An admin
-    changing the Package's catalog price afterward can never move this
-    number; every advance/final calculation for this booking reads
-    from here, never from booking.package.starting_price directly.
+    The agreed financial terms of a project, frozen the moment it
+    becomes financially active (the first time any PaymentOrder is
+    created for it — see PaymentCalculationService.get_or_create_snapshot).
+    An admin changing the Package's catalog price, or the package a
+    booking points at, afterwards can never move these numbers: every
+    advance/final calculation for this booking reads from here, never
+    from booking.package.starting_price directly.
+
+    Holds everything the spec asks the snapshot to hold: the agreed
+    price and currency, the advance and final amounts, the split they
+    were cut by, and the package and booking they belong to (the
+    booking is the one-to-one key; the package is kept both as a link
+    and as its name, so the record still reads correctly if the package
+    is later renamed or removed).
+
+    Immutable: a row is written once. save() refuses to change an
+    existing row and delete() refuses outright, the same append-only
+    rule PaymentEvent follows. (QuerySet.update/delete bypass model
+    methods by design; nothing in this project uses them on snapshots
+    and the Django admin for this model has no change or delete
+    permission.)
     """
 
     booking = models.OneToOneField(Booking, on_delete=models.PROTECT, related_name="price_snapshot")
     agreed_price = models.DecimalField(max_digits=10, decimal_places=2)
     currency = models.CharField(max_length=3, default="INR")
+    # The split the two amounts below were cut by, in whole percent for
+    # the advance. Stored with the amounts so a project keeps its terms
+    # even if the platform-wide default ever changes.
+    advance_percent = models.PositiveSmallIntegerField(default=50)
+    advance_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    final_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    package = models.ForeignKey(
+        "catalog.Package", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+        help_text="The package the price was taken from, when it was taken.",
+    )
+    package_name = models.CharField(max_length=200, blank=True, default="")
     snapshotted_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -392,7 +456,48 @@ class ProjectPriceSnapshot(models.Model):
             # booking unpayable forever even after the package price is
             # fixed. get_or_create_snapshot refuses to create one.
             models.CheckConstraint(condition=models.Q(agreed_price__gt=0), name="snapshot_price_positive"),
+            # Both halves of the split are real payments.
+            models.CheckConstraint(
+                condition=models.Q(advance_amount__gt=0) & models.Q(final_amount__gt=0),
+                name="snapshot_parts_positive",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(advance_percent__gte=1) & models.Q(advance_percent__lte=99),
+                name="snapshot_split_percent_in_range",
+            ),
+            # advance + final = agreed price, to within half a paisa (the
+            # arithmetic is exact on PostgreSQL; SQLite does it in
+            # floating point, which the tolerance absorbs). The split
+            # service derives the final amount by subtraction, so in
+            # practice the difference is exactly zero.
+            models.CheckConstraint(
+                condition=LessThan(
+                    Abs(F("agreed_price") - F("advance_amount") - F("final_amount")),
+                    models.Value(Decimal("0.005"), output_field=models.DecimalField(max_digits=10, decimal_places=3)),
+                ),
+                name="snapshot_parts_add_up",
+            ),
         ]
 
     def __str__(self):
         return f"{self.booking_id} — {self.currency} {self.agreed_price}"
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise RuntimeError("ProjectPriceSnapshot rows are immutable and cannot be modified.")
+        # The terms follow from the price and the split, and are derived
+        # exactly once, here, by the one split function — a caller that
+        # only knows the price (older code, a test) still produces a
+        # complete, consistent row.
+        if self.advance_amount is None or self.final_amount is None:
+            advance, final = split_advance_and_final(
+                Decimal(self.agreed_price), advance_percent=Decimal(self.advance_percent)
+            )
+            if self.advance_amount is None:
+                self.advance_amount = advance
+            if self.final_amount is None:
+                self.final_amount = final
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise RuntimeError("ProjectPriceSnapshot rows are immutable and cannot be deleted.")

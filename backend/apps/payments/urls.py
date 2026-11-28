@@ -39,8 +39,11 @@ urlpatterns = [
     ),
     # Cross-phase
     path("bookings/<uuid:pk>/summary/", views.ProjectPaymentSummaryView.as_view(), name="summary"),
+    path("bookings/<uuid:pk>/refresh/", views.PaymentRefreshView.as_view(), name="refresh"),
     path("history/", views.PaymentHistoryView.as_view(), name="history"),
+    path("history/<uuid:pk>/", views.PaymentHistoryDetailView.as_view(), name="history-detail"),
     # Admin
+    path("admin/reconciliation/", views.AdminReconciliationOverviewView.as_view(), name="admin-reconciliation"),
     path("admin/payments/", views.AdminPaymentListView.as_view(), name="admin-payment-list"),
     path("admin/payments/<uuid:pk>/", views.AdminPaymentDetailView.as_view(), name="admin-payment-detail"),
     path(

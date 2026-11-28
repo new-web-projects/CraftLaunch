@@ -1,4 +1,5 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Q
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import filters, generics, status
@@ -16,6 +17,7 @@ from .models import Payment
 from .serializers import (
     AdminPaymentDetailSerializer,
     AdminPaymentSerializer,
+    CustomerPaymentDetailSerializer,
     DeveloperPaymentStatusSerializer,
     DeveloperPaymentSummarySerializer,
     PaymentHistoryItemSerializer,
@@ -23,11 +25,13 @@ from .serializers import (
     PaymentSerializer,
     PaymentVerifySerializer,
     ProjectPaymentSummarySerializer,
+    ReconciliationOverviewSerializer,
     ReviewResolveSerializer,
 )
 from .services import (
     PaymentCalculationService,
     PaymentOrderService,
+    PaymentRefreshService,
     PaymentVerificationService,
     ReconciliationService,
     WebhookService,
@@ -46,6 +50,21 @@ class PaymentActionThrottle(SimpleRateThrottle):
     every endpoint this applies to requires authentication."""
 
     scope = "payment_action"
+
+    def get_cache_key(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return None
+        return self.cache_format % {"scope": self.scope, "ident": request.user.pk}
+
+
+class PaymentRefreshThrottle(SimpleRateThrottle):
+    """"Check my payment again" calls Razorpay's API on the customer's
+    behalf, and the page polls it while a payment is pending — so it
+    gets a rate of its own: generous enough for a bounded poll plus a
+    few manual taps, low enough that one account can't use it to hammer
+    the gateway. Keyed by user (the endpoint requires authentication)."""
+
+    scope = "payment_refresh"
 
     def get_cache_key(self, request, view):
         if not request.user or not request.user.is_authenticated:
@@ -216,6 +235,32 @@ class ProjectPaymentSummaryView(APIView):
         return Response(serializer_class(summary).data)
 
 
+class PaymentRefreshView(APIView):
+    """POST /api/payments/bookings/<uuid>/refresh/ — "check my payment
+    again", for the customer whose browser lost the thread (closed tab,
+    dropped connection, a webhook running late).
+
+    The request carries nothing: the backend asks Razorpay what happened
+    to this project's unfinished payments and records it through the same
+    path the webhook uses. The response is what the page needs to redraw
+    — the outcome of the check and the project's fresh payment summary —
+    so there is no second request, and no way for the page to decide the
+    outcome itself. Customer only, and only for their own bookings
+    (Booking.objects.for_user scopes it; anyone else gets a 404)."""
+
+    permission_classes = [IsAuthenticated, IsCustomer]
+    throttle_classes = [PaymentRefreshThrottle]
+
+    def post(self, request, pk):
+        booking = _get_booking_for_customer(request, pk)
+        result = PaymentRefreshService.refresh(booking, customer=request.user)
+        # The refresh may have settled a payment and completed the
+        # project; the summary is built from the booking as it is now.
+        booking.refresh_from_db()
+        summary = PaymentCalculationService.get_project_summary(booking, viewer=request.user)
+        return Response({"result": result, "summary": ProjectPaymentSummarySerializer(summary).data})
+
+
 class PaymentHistoryView(generics.ListAPIView):
     """GET /api/payments/history/ — every payment across every
     booking the requesting customer has ever made. Scoped strictly to
@@ -231,6 +276,24 @@ class PaymentHistoryView(generics.ListAPIView):
             Payment.objects.filter(customer=self.request.user)
             .select_related("booking")
             .prefetch_related("orders__transactions")
+        )
+
+
+class PaymentHistoryDetailView(generics.RetrieveAPIView):
+    """GET /api/payments/history/<uuid>/ — one of the customer's own
+    payments in full: its state, every attempt at paying it, any refunds.
+    The queryset is filtered to request.user *before* the lookup, so
+    another customer's payment id is simply a 404 — indistinguishable
+    from an id that doesn't exist."""
+
+    permission_classes = [IsAuthenticated, IsCustomer]
+    serializer_class = CustomerPaymentDetailSerializer
+
+    def get_queryset(self):
+        return (
+            Payment.objects.filter(customer=self.request.user)
+            .select_related("booking", "booking__status")
+            .prefetch_related("orders__transactions__refunds")
         )
 
 
@@ -272,14 +335,14 @@ class RazorpayWebhookView(APIView):
         try:
             WebhookService.process_webhook(raw_body=raw_body, signature=signature, event_id=event_id)
         except DjangoValidationError as exc:
-            # A 4xx here tells Razorpay this delivery failed and to
-            # retry — correct for "signature verification failed" or
-            # "missing event id", both of which are either an attack
-            # or a misconfiguration, not something more retries fix on
-            # their own, but returning 4xx (not 5xx) still avoids
-            # Razorpay's automatic webhook-disable-after-24h-of-failures
-            # behavior being triggered by something that will never
-            # resolve itself.
+            # Razorpay counts any non-2xx as a failed delivery: it retries
+            # for 24 hours and then disables a webhook that keeps failing,
+            # emailing the Dashboard's alert address. That is the outcome
+            # we want for "signature verification failed" or "no event
+            # id" on a genuine delivery — it means this server's webhook
+            # secret does not match the Dashboard's, which somebody needs
+            # to be told about. A forged request gets the same 400 and
+            # changes nothing.
             raise _django_validation_to_drf(exc)
 
         # Razorpay requires a 2xx within 5 seconds or it queues a
@@ -299,7 +362,24 @@ class RazorpayWebhookView(APIView):
 # =====================================================================
 
 
+# What an administrator means by the outcome chips on the payments page,
+# as filters on the records. `phase` (advance / final) is its own
+# parameter and combines with any of these.
+ADMIN_OUTCOME_FILTERS = {
+    "successful": Q(status__in=sorted(Payment.SETTLED_STATUSES)),
+    "failed": Q(status=Payment.Status.FAILED),
+    "pending": Q(status__in=[Payment.Status.PENDING, Payment.Status.AUTHORIZED]),
+    "verification_failed": Q(status=Payment.Status.VERIFICATION_FAILED),
+    "reconciliation_required": Q(needs_review=True),
+}
+
+
 class AdminPaymentListView(generics.ListAPIView):
+    """GET /api/payments/admin/payments/ — read-only. Filters (all
+    optional, all combinable): `status` (one or more raw statuses),
+    `phase`, `outcome` (successful, failed, pending, verification_failed,
+    reconciliation_required) and `needs_review`."""
+
     permission_classes = [IsAuthenticated, IsAdminRole]
     serializer_class = AdminPaymentSerializer
     filter_backends = [filters.OrderingFilter]
@@ -314,6 +394,14 @@ class AdminPaymentListView(generics.ListAPIView):
         phase_param = self.request.query_params.get("phase")
         if phase_param:
             qs = qs.filter(phase=phase_param)
+        outcome_param = self.request.query_params.get("outcome")
+        if outcome_param:
+            outcome_filter = ADMIN_OUTCOME_FILTERS.get(outcome_param)
+            if outcome_filter is None:
+                raise DRFValidationError(
+                    {"outcome": [f"Unknown outcome. Use one of: {', '.join(sorted(ADMIN_OUTCOME_FILTERS))}."]}
+                )
+            qs = qs.filter(outcome_filter)
         if self.request.query_params.get("needs_review", "").lower() in ("1", "true", "yes"):
             qs = qs.filter(needs_review=True)
         return qs
@@ -332,6 +420,18 @@ class AdminPaymentDetailView(generics.RetrieveAPIView):
     permission_classes = [IsAuthenticated, IsAdminRole]
     serializer_class = AdminPaymentDetailSerializer
     queryset = _admin_payment_detail_queryset()
+
+
+class AdminReconciliationOverviewView(APIView):
+    """GET /api/payments/admin/reconciliation/ — what is waiting on a
+    person, how much of it involves money already received, and the
+    latest findings. Read-only; every figure is counted here, from the
+    records."""
+
+    permission_classes = [IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        return Response(ReconciliationOverviewSerializer(ReconciliationService.overview()).data)
 
 
 class AdminPaymentReconcileView(APIView):

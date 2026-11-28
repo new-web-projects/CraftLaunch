@@ -23,7 +23,13 @@ CONFIGURATION_ENCRYPTION_KEY = env("CONFIGURATION_ENCRYPTION_KEY", default=None)
 
 DEBUG = True
 
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+# Extra hostnames to accept on top of the localhost ones — added to them,
+# never replacing them. The one real use: the public host of a tunnel (or
+# of a forwarded Codespaces port) while testing Razorpay webhooks against
+# this machine; see docs/PAYMENTS.md. A different name from the
+# production-only DJANGO_ALLOWED_HOSTS on purpose, so a .env copied from
+# .env.example can't shut localhost out.
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]", *env.list("DJANGO_DEV_EXTRA_ALLOWED_HOSTS", default=[])]
 
 # Point this at a Neon Postgres connection string, e.g.:
 #   postgres://user:password@ep-xxxx.neon.tech/craftlaunch?sslmode=require
