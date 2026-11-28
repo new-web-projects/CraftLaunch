@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { z } from "zod";
 
 import { Button } from "@/components/ui/button";
@@ -47,7 +47,7 @@ export default function RegisterPage() {
   const {
     register,
     handleSubmit,
-    watch,
+    control,
     setValue,
     formState: { errors, isSubmitting },
   } = useForm<RegisterForm>({
@@ -63,7 +63,9 @@ export default function RegisterPage() {
     },
   });
 
-  const role = watch("role");
+  // useWatch rather than watch(): the form's watch() function cannot be
+  // memoized safely (lint rule react-hooks/incompatible-library); the hook can.
+  const role = useWatch({ control, name: "role" });
 
   async function onSubmit(values: RegisterForm) {
     setFormError(null);
