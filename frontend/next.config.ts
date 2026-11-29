@@ -25,6 +25,14 @@ const nextConfig: NextConfig = {
   // flag — see the write-up in the response this file was delivered with.)
   skipTrailingSlashRedirect: true,
 
+  // Lets Next.js nudge AI coding agents (not people) to apply security
+  // upgrades when the installed version has a published advisory. "security"
+  // is what the Next.js 16.4.2 -> 16.4.6 upgrade prompt asked to be set; it is
+  // also this version's default, so setting it changes no behaviour.
+  experimental: {
+    agentUpgrade: "security",
+  },
+
   // Codespaces-only: when NEXT_PUBLIC_API_URL is left empty (see
   // .env.local / scripts/codespaces-setup.sh), proxy same-origin /api/*
   // calls through to the Django dev server running in this same
